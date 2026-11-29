@@ -10,8 +10,11 @@ from types import SimpleNamespace
 import pytest
 
 from gfapdefinisher.catalog import (
+    CandidateEnding,
+    EndCatalogEntry,
     EndCategory,
     HorizonReason,
+    build_end_candidates,
     build_end_catalog,
     emit_end_catalog,
     load_end_evidence,
@@ -19,6 +22,7 @@ from gfapdefinisher.catalog import (
 from gfapdefinisher.cli import main
 from gfapdefinisher.emitter import AgpGapRow, AgpRecord
 from gfapdefinisher.graph import BidirectedGraph
+from gfapdefinisher.resolver import PafHit
 
 
 def _random_seq(rng: random.Random, n: int) -> str:
@@ -403,3 +407,421 @@ def test_cli_finish_end_evidence_flag(tmp_path: Path, capsys: pytest.CaptureFixt
     assert rows["SUPER_1:3p"]["candidate_endings"] == "cap3+[family:fam_7]"
     assert rows["SUPER_1:3p"]["candidate_families"] == "fam_7"
     assert rows["SUPER_1:3p"]["candidate_molecules"] == "read_x"
+
+
+def _placement(cid: str, source: str, record: str, strand: str, start: int, end: int, target_bp: int) -> dict:
+    return {
+        "cluster_id": cid,
+        "source": source,
+        "record": record,
+        "strand": strand,
+        "start": start,
+        "end": end,
+        "target_bp": target_bp,
+        "consensus_start": 0,
+        "consensus_end": end - start,
+        "matches": end - start - 5,
+        "alignment_bp": end - start,
+        "mapq": 60,
+        "family_molecules": 2,
+        "patterns": "",
+    }
+
+
+def _hit(read: str, strand: str, target: str, tlen: int, tstart: int, tend: int, qstart: int, qend: int) -> PafHit:
+    return PafHit(read, 4000, qstart, qend, strand, target, tlen, tstart, tend, qend - qstart, qend - qstart, 60)
+
+
+def _spanning_reads(read: str, core: str, cap: str, core_len: int, cap_len: int) -> list[PafHit]:
+    """A molecule crossing from the end of ``core`` into the start of ``cap``."""
+    return [
+        _hit(read, "+", core, core_len, core_len - 1500, core_len, 0, 1500),
+        _hit(read, "+", cap, cap_len, 0, 1500, 1500, 3000),
+    ]
+
+
+def _two_cap_fixture(tmp_path: Path, *, rdna: bool = False, extra_placements=(), extra_families=()):
+    """One chromosome whose 3p horizon (coreA+) can end in capX+ or capY+, both in family fam_A."""
+    rng = random.Random(11)
+    graph = BidirectedGraph()
+    seqs = {name: _random_seq(rng, n) for name, n in (("capL", 3000), ("coreA", 20000), ("capX", 3000), ("capY", 3000))}
+    for name, seq in seqs.items():
+        graph.add_segment(name, len(seq), depth=60.0 if name == "coreA" else 5.0, sequence=seq)
+    graph.add_edge("capL+", "coreA+", "100M")
+    telomeric = {"capL-", "capX+", "capY+"}
+    ledger = {
+        f"{name}{s}": SimpleNamespace(
+            has_terminal_telomere=f"{name}{s}" in telomeric, rdna_hit_count=int(rdna and name.startswith("cap"))
+        )
+        for name in seqs
+        for s in "+-"
+    }
+    orphan_caps = {name: (f"{name}+", f"{name}-") for name in ("capX", "capY")}
+    agp: list[AgpRecord | AgpGapRow] = [
+        AgpRecord("SUPER_1", 1, 3000, 1, "W", "capL", 1, 3000, "+"),
+        AgpRecord("SUPER_1", 3001, 23000, 2, "W", "coreA", 1, 20000, "+"),
+    ]
+    if rdna:
+        agp.append(AgpGapRow("SUPER_1", 23001, 23100, 3, "U", 100, "repeat", "yes", "rna_tangle"))
+    payload = _make_end_evidence_payload("0" * 64)
+    payload["consensus_placements"] += list(extra_placements)
+    payload["families"] += list(extra_families)
+    path = tmp_path / "end_evidence.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return graph, ledger, orphan_caps, agp, load_end_evidence(path)
+
+
+def _candidates(tmp_path: Path, paf_hits=None, raw_graph=None, raw_paf_hits=None, **fixture):
+    graph, ledger, orphan_caps, agp, evidence = _two_cap_fixture(tmp_path, **fixture)
+    entries, _ = build_end_catalog(
+        graph,
+        ledger,
+        agp,
+        orphan_caps,
+        core_coverage=60.0,
+        paf_hits=paf_hits,
+        end_evidence=evidence,
+        raw_graph=raw_graph,
+        raw_paf_hits=raw_paf_hits,
+    )
+    payload = build_end_candidates(entries, agp, evidence, {"primary_gfa": {"path": "p.gfa", "sha256": "abc"}})
+    ends = {e["end_id"]: e for e in payload["ends"]}
+    return payload, ends["SUPER_1:3p"], {c["candidate_id"]: c for c in ends["SUPER_1:3p"]["candidates"]}
+
+
+def test_shared_family_evidence_keeps_two_candidates_ambiguous_and_unassigned(tmp_path: Path):
+    payload, end, cands = _candidates(tmp_path)
+
+    assert payload["version"] == 1
+    assert payload["sources"]["primary_gfa"]["sha256"] == "abc"
+    assert end["horizon"]["port"] == "coreA+"
+    assert end["horizon"]["reference"] == {"object_id": "SUPER_1", "start": 3001, "end": 23000, "orientation": "+"}
+    assert set(cands) == {"SUPER_1:3p>capX+", "SUPER_1:3p>capY+"}
+    for cid, cand in cands.items():
+        assert cand["status"] == "ambiguous"
+        assert cand["competing_candidate_ids"] == [c for c in cands if c != cid]
+        assert cand["evidence_types"] == ["family"]
+        assert cand["family"]["molecule_ids"] == ["mol_1", "mol_2"]
+        assert cand["anchors"]["molecule_ids"] == []
+        assert cand["spanning"]["molecule_ids"] == []
+        assert [p["record"] for p in cand["distal_placements"]] == [cid.split(">")[1][:-1]]
+
+    (family,) = payload["families"]
+    assert family["cluster_id"] == "fam_A"
+    assert family["end_ids"] == ["SUPER_1:3p"]
+    assert family["distal_ports"] == ["capX+", "capY+"]
+    assert family["assignment"] == "unassigned"
+    assert family["assignment_by_end"] == {"SUPER_1:3p": None}
+    assert {(p["source"], p["record"]) for p in family["observed_placements"]} == {
+        ("primary", "coreA"),
+        ("primary", "capX"),
+        ("primary", "capY"),
+    }
+
+
+def test_spanning_molecules_discriminate_without_dropping_the_rival(tmp_path: Path):
+    hits = _spanning_reads("span_x", "coreA", "capX", 20000, 3000)
+    _, _, cands = _candidates(tmp_path, paf_hits=hits)
+
+    preferred, rival = cands["SUPER_1:3p>capX+"], cands["SUPER_1:3p>capY+"]
+    assert preferred["status"] == "preferred"
+    assert rival["status"] == "alternative"
+    assert rival["competing_candidate_ids"] == ["SUPER_1:3p>capX+"]
+    assert preferred["spanning"]["molecule_ids"] == ["span_x"]
+    assert rival["spanning"]["molecule_ids"] == []
+    # Family support still lists both caps; only the spanning molecule separates them.
+    assert preferred["family"]["cluster_ids"] == rival["family"]["cluster_ids"] == ["fam_A"]
+    (flanks,) = preferred["spanning"]["junction_molecules"][0]["flanks"]
+    assert flanks["layer"] == "primary"
+    assert flanks["left"] == {
+        "record": "coreA",
+        "orientation": "+",
+        "start": 18500,
+        "end": 20000,
+        "read_start": 0,
+        "read_end": 1500,
+        "aligned_strand": "+",
+    }
+    assert (flanks["right"]["record"], flanks["right"]["start"], flanks["right"]["end"]) == ("capX", 0, 1500)
+
+
+def test_a_molecule_seen_in_both_layers_counts_once_per_junction(tmp_path: Path):
+    raw = BidirectedGraph()
+    for name, length in (("rcore", 20000), ("rcapX", 3000), ("rcapY", 3000)):
+        raw.add_segment(name, length, depth=1.0)
+    raw.add_edge("rcore+", "rcapX+", "100M")
+    raw.add_edge("rcore+", "rcapY+", "100M")
+    placements = [
+        _placement("fam_A", "raw", "rcore", "+", 18000, 18500, 20000),
+        _placement("fam_X", "primary", "capX", "+", 0, 500, 3000),
+        _placement("fam_X", "raw", "rcapX", "+", 0, 500, 3000),
+        _placement("fam_Y", "primary", "capY", "+", 0, 500, 3000),
+        _placement("fam_Y", "raw", "rcapY", "+", 0, 500, 3000),
+    ]
+    primary_hits = _spanning_reads("both_layers", "coreA", "capX", 20000, 3000)
+    raw_hits = _spanning_reads("both_layers", "rcore", "rcapX", 20000, 3000) + _spanning_reads(
+        "raw_only", "rcore", "rcapX", 20000, 3000
+    )
+    _, _, cands = _candidates(
+        tmp_path,
+        paf_hits=primary_hits,
+        raw_graph=raw,
+        raw_paf_hits=raw_hits,
+        extra_placements=placements,
+        extra_families=[
+            {"cluster_id": "fam_X", "members": [], "haplotype_patterns": []},
+            {"cluster_id": "fam_Y", "members": [], "haplotype_patterns": []},
+        ],
+    )
+
+    cap_x, cap_y = cands["SUPER_1:3p>capX+"], cands["SUPER_1:3p>capY+"]
+    assert cap_x["spanning"]["molecule_ids"] == ["both_layers", "raw_only"]
+    both = next(m for m in cap_x["spanning"]["junction_molecules"] if m["molecule_id"] == "both_layers")
+    assert both["layers"] == ["primary", "raw"]
+    assert [f["layer"] for f in both["flanks"]] == ["primary", "raw"]
+    assert both["flanks"][1]["left"]["record"] == "rcore"
+    assert cap_x["status"] == "preferred"
+    # The raw graph keeps the competing proposal: the same flank reaches rcapY too.
+    assert [(p["layer"], p["ports"]) for p in cap_x["paths"]] == [("raw", ["rcore+", "rcapX+"])]
+    assert [(p["layer"], p["ports"]) for p in cap_y["paths"]] == [("raw", ["rcore+", "rcapY+"])]
+    assert cap_x["paths"][0]["anchor_families"] == ["fam_A", "fam_X"]
+    assert cap_x["family"]["layers"] == ["primary", "raw"]
+    assert cap_y["status"] == "alternative"
+    assert cap_y["spanning"]["molecule_ids"] == []
+
+
+def test_rdna_flank_linkage_is_reported_apart_from_the_unresolved_array(tmp_path: Path):
+    hits = _spanning_reads("span_x", "coreA", "capX", 20000, 3000)
+    _, end, cands = _candidates(tmp_path, paf_hits=hits, rdna=True)
+
+    assert end["horizon"]["reason"] == "rdna"
+    assert "rdna" in cands["SUPER_1:3p>capX+"]["evidence_types"]
+    assert end["rdna"]["flank_linkage"]["state"] == "confirmed"
+    assert end["rdna"]["array"] == {"sequence": "unresolved", "copy_order": "unresolved", "linkage": "rna_tangle"}
+    assert end["rdna"]["distal_flank_linkage"] == {
+        "SUPER_1:3p>capX+": "confirmed",
+        "SUPER_1:3p>capY+": "unconfirmed",
+    }
+
+
+def test_cli_finish_writes_end_candidates_and_keeps_the_catalog_contract(tmp_path: Path):
+    gfa = tmp_path / "asm.gfa"
+    core = "A" * 120000 + "TTAGGC" * 35
+    cap_5p = "GCCTAA" * 35 + "A" * 10000
+    cap_orphan = "G" * 10000 + "TTAGGC" * 35
+    gfa.write_text(
+        f"H\tVN:Z:1.0\n"
+        f"S\tcap5\t{cap_5p}\tLN:i:{len(cap_5p)}\tdp:f:6.0\n"
+        f"S\tsom5\t{cap_5p}\tLN:i:{len(cap_5p)}\tdp:f:30.0\n"
+        f"S\tcore1\t{core}\tLN:i:{len(core)}\tdp:f:60.0\n"
+        f"S\tcap3\t{cap_orphan}\tLN:i:{len(cap_orphan)}\tdp:f:5.0\n"
+        f"L\tcore1\t-\tcap5\t-\t100M\n"
+        f"L\tcore1\t-\tsom5\t-\t100M\n",
+        encoding="utf-8",
+    )
+    raw = tmp_path / "raw.gfa"
+    raw.write_text(
+        "H\tVN:Z:1.0\nS\trcore\t*\tLN:i:20000\nS\trcap3\t*\tLN:i:10210\nL\trcore\t+\trcap3\t+\t100M\n",
+        encoding="utf-8",
+    )
+    raw_paf = tmp_path / "raw.paf"
+    raw_paf.write_text(
+        "ont_1\t4000\t0\t1500\t+\trcore\t20000\t18500\t20000\t1450\t1500\t60\n"
+        "ont_1\t4000\t1500\t3000\t+\trcap3\t10210\t0\t1500\t1450\t1500\t60\n",
+        encoding="utf-8",
+    )
+    evidence = tmp_path / "evidence.json"
+    evidence.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "coordinate_system": "zero-based half-open on forward sequences",
+                "graph_sha256": {
+                    "primary": hashlib.sha256(gfa.read_bytes()).hexdigest(),
+                    "raw": hashlib.sha256(raw.read_bytes()).hexdigest(),
+                },
+                "families": [{"cluster_id": "fam_7", "members": [], "haplotype_patterns": []}],
+                "consensus_placements": [
+                    _placement("fam_7", "primary", "core1", "+", len(core) - 200, len(core), len(core)),
+                    _placement(
+                        "fam_7", "primary", "cap3", "+", len(cap_orphan) - 200, len(cap_orphan), len(cap_orphan)
+                    ),
+                    _placement("fam_7", "raw", "rcore", "+", 19800, 20000, 20000),
+                    _placement("fam_7", "raw", "rcap3", "+", 10010, 10210, 10210),
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def finish(out: Path, *extra: str) -> dict:
+        base = ["finish", "--gfa", str(gfa), "--out-dir", str(out), "--nominate-super", "--end-evidence", str(evidence)]
+        assert main(base + list(extra)) == 0
+        return json.loads((out / "end_candidates.json").read_text())
+
+    primary_only = finish(tmp_path / "primary")
+    with_raw = finish(tmp_path / "raw", "--raw-gfa", str(raw), "--raw-ont-paf", str(raw_paf))
+
+    for name, payload in (("primary", primary_only), ("raw", with_raw)):
+        assert payload["version"] == 1
+        fasta = tmp_path / name / "scaffolds.fasta"
+        assert payload["sources"]["reference_fasta"]["sha256"] == hashlib.sha256(fasta.read_bytes()).hexdigest()
+    assert primary_only["sources"].keys() == {"primary_gfa", "reference_fasta", "end_evidence"}
+    assert with_raw["sources"]["raw_gfa"]["sha256"] == hashlib.sha256(raw.read_bytes()).hexdigest()
+
+    (cand,) = [c for e in with_raw["ends"] if e["end_id"] == "SUPER_1:3p" for c in e["candidates"]]
+    assert cand["candidate_id"] == "SUPER_1:3p>cap3+"
+    assert cand["status"] == "unique"
+    assert [p["ports"] for p in cand["paths"]] == [["rcore+", "rcap3+"]]
+    assert cand["spanning"]["molecule_ids"] == ["ont_1"]
+    (plain,) = [c for e in primary_only["ends"] if e["end_id"] == "SUPER_1:3p" for c in e["candidates"]]
+    assert plain["paths"] == [] and plain["spanning"]["molecule_ids"] == []
+
+    # Raw-layer input adds evidence but leaves the endings and families the catalog reports unchanged.
+    def legacy(out: str) -> dict[str, tuple[str, str]]:
+        with (tmp_path / out / "end_catalog.tsv").open() as fh:
+            return {
+                r["end_id"]: (r["candidate_endings"], r["candidate_families"])
+                for r in csv.DictReader(fh, delimiter="\t")
+            }
+
+    assert legacy("primary") == legacy("raw")
+    assert legacy("raw")["SUPER_1:3p"] == ("cap3+[family:fam_7]", "fam_7")
+
+    with pytest.raises(SystemExit):
+        main(["finish", "--gfa", str(gfa), "--out-dir", str(tmp_path / "bad"), "--raw-ont-paf", str(raw_paf)])
+
+
+def _two_chromosome_candidates(tmp_path: Path, paf_hits=None):
+    """Two chromosomes whose open 3p ends both see caps capX and capY through family fam_A."""
+    rng = random.Random(5)
+    graph = BidirectedGraph()
+    seqs = {
+        name: _random_seq(rng, n)
+        for name, n in (
+            ("capL", 3000),
+            ("coreA", 20000),
+            ("capM", 3000),
+            ("coreB", 18000),
+            ("capX", 3000),
+            ("capY", 3000),
+        )
+    }
+    for name, seq in seqs.items():
+        graph.add_segment(name, len(seq), depth=60.0 if name.startswith("core") else 5.0, sequence=seq)
+    graph.add_edge("capL+", "coreA+", "100M")
+    graph.add_edge("capM+", "coreB+", "100M")
+    telomeric = {"capL-", "capM-", "capX+", "capY+"}
+    ledger = {
+        f"{name}{s}": SimpleNamespace(has_terminal_telomere=f"{name}{s}" in telomeric, rdna_hit_count=0)
+        for name in seqs
+        for s in "+-"
+    }
+    orphan_caps = {name: (f"{name}+", f"{name}-") for name in ("capX", "capY")}
+    agp = []
+    for obj, (cap5, core) in {"SUPER_1": ("capL", "coreA"), "SUPER_2": ("capM", "coreB")}.items():
+        agp.append(AgpRecord(obj, 1, 3000, 1, "W", cap5, 1, 3000, "+"))
+        agp.append(AgpRecord(obj, 3001, 3000 + len(seqs[core]), 2, "W", core, 1, len(seqs[core]), "+"))
+    placements = [
+        _placement("fam_A", "primary", record, "+", 0, 500, len(seqs[record]))
+        for record in ("coreA", "coreB", "capX", "capY")
+    ]
+    ev_path = tmp_path / "evidence.json"
+    ev_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "coordinate_system": "zero-based half-open on forward sequences",
+                "graph_sha256": {"primary": "0" * 64},
+                "families": [
+                    {
+                        "cluster_id": "fam_A",
+                        "members": [
+                            {"end_id": "m:3p", "molecule_id": "m", "read_end": "3p", "tract_start": 0, "tract_end": 200}
+                        ],
+                        "haplotype_patterns": [],
+                    }
+                ],
+                "consensus_placements": placements,
+            }
+        )
+    )
+    evidence = load_end_evidence(ev_path)
+    entries, _ = build_end_catalog(
+        graph, ledger, agp, orphan_caps, core_coverage=60.0, paf_hits=paf_hits, end_evidence=evidence
+    )
+    payload = build_end_candidates(entries, agp, evidence, {})
+    statuses = {c["candidate_id"]: c["status"] for e in payload["ends"] for c in e["candidates"]}
+    (family,) = payload["families"]
+    return statuses, family
+
+
+def test_a_family_shared_by_two_ends_is_reported_for_both_and_assigned_to_neither(tmp_path: Path):
+    statuses, family = _two_chromosome_candidates(tmp_path)
+
+    assert statuses == {
+        "SUPER_1:3p>capX+": "ambiguous",
+        "SUPER_1:3p>capY+": "ambiguous",
+        "SUPER_2:3p>capX+": "ambiguous",
+        "SUPER_2:3p>capY+": "ambiguous",
+    }
+    assert family["end_ids"] == ["SUPER_1:3p", "SUPER_2:3p"]
+    assert family["distal_ports"] == ["capX+", "capY+"]
+    assert family["assignment"] == "unassigned"
+    assert family["assignment_by_end"] == {"SUPER_1:3p": None, "SUPER_2:3p": None}
+
+
+def test_discriminating_molecules_assign_each_end_without_hiding_the_crossed_proposals(tmp_path: Path):
+    hits = _spanning_reads("span_1", "coreA", "capX", 20000, 3000) + _spanning_reads(
+        "span_2", "coreB", "capY", 18000, 3000
+    )
+    statuses, family = _two_chromosome_candidates(tmp_path, paf_hits=hits)
+
+    assert statuses == {
+        "SUPER_1:3p>capX+": "preferred",
+        "SUPER_1:3p>capY+": "alternative",
+        "SUPER_2:3p>capX+": "alternative",
+        "SUPER_2:3p>capY+": "preferred",
+    }
+    assert family["assignment"] == "assigned"
+    assert family["assignment_by_end"] == {"SUPER_1:3p": "SUPER_1:3p>capX+", "SUPER_2:3p": "SUPER_2:3p>capY+"}
+
+
+def test_a_lone_candidate_on_an_end_sharing_unresolved_unitigs_is_not_unique_without_spanning_molecules():
+    def end(category: EndCategory) -> EndCatalogEntry:
+        return EndCatalogEntry(
+            "SUPER_1",
+            "3p",
+            ("coreA+",),
+            (),
+            "coreA+",
+            HorizonReason.SATELLITE,
+            candidates=[CandidateEnding("capX+", ("satellite-kmer",))],
+            category=category,
+        )
+
+    status = {
+        category: build_end_candidates([end(category)], [], None, {})["ends"][0]["candidates"][0]
+        for category in (EndCategory.BOUNDED, EndCategory.SHARED)
+    }
+    assert status[EndCategory.BOUNDED]["status"] == "unique"
+    assert status[EndCategory.SHARED]["status"] == "ambiguous"
+    # A sequence-similarity tag alone is not physical linkage, whatever the status.
+    assert status[EndCategory.BOUNDED]["physical_support"] is False
+
+
+def test_load_end_evidence_checks_the_raw_digest_when_a_raw_gfa_is_given(tmp_path: Path):
+    primary, raw = tmp_path / "primary.gfa", tmp_path / "raw.gfa"
+    primary.write_bytes(b"H\tVN:Z:1.0\n")
+    raw.write_bytes(b"H\tVN:Z:1.0\nS\tr\t*\tLN:i:1\n")
+    payload = _make_end_evidence_payload(hashlib.sha256(primary.read_bytes()).hexdigest())
+    ev_path = tmp_path / "evidence.json"
+
+    payload["graph_sha256"]["raw"] = hashlib.sha256(raw.read_bytes()).hexdigest()
+    ev_path.write_text(json.dumps(payload))
+    assert load_end_evidence(ev_path, primary_gfa=primary, raw_gfa=raw).version == 1
+
+    payload["graph_sha256"]["raw"] = "0" * 64
+    ev_path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="Raw GFA SHA-256 mismatch"):
+        load_end_evidence(ev_path, primary_gfa=primary, raw_gfa=raw)
