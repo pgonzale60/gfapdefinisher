@@ -22,7 +22,7 @@ import hashlib
 import json
 from collections import Counter, deque
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from io import DEFAULT_BUFFER_SIZE
 from pathlib import Path
@@ -35,6 +35,7 @@ from gfapdefinisher.resolver import (
     SATELLITE_MIN_TIP_REPEATS,
     OntBridgingEngine,
     PafHit,
+    SpanningRead,
     _port_boundary_slack,
     reverse_complement,
     tip_satellite_kmer,
@@ -65,13 +66,67 @@ _CERTAIN_GAP_JOIN = {"ont-spanning": "read-gap", "graph": "graph-gap", "graph-wa
 
 
 @dataclass(frozen=True, slots=True)
+class FlankHit:
+    """A molecule alignment to a flank, in the walk orientation of the flank port.
+
+    ``start``/``end`` are zero-based half-open on the flank sequence read along the
+    walk; ``read_start``/``read_end`` are on the molecule as sequenced.
+    """
+
+    record: str
+    orientation: str
+    start: int
+    end: int
+    read_start: int
+    read_end: int
+    aligned_strand: str
+
+
+@dataclass(frozen=True, slots=True)
+class SpanningFlanks:
+    """How one graph layer places a molecule across a junction."""
+
+    layer: str
+    walk_strand: str
+    left: FlankHit
+    right: FlankHit
+    gap_start: int
+    gap_end: int
+
+
+@dataclass(frozen=True, slots=True)
+class SpanningSupport:
+    """An original molecule spanning a junction, once per junction across graph layers."""
+
+    molecule_id: str
+    flanks: tuple[SpanningFlanks, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GraphPath:
+    """Oriented walk through one graph layer, from the flank port to the distal cap port."""
+
+    layer: str
+    ports: tuple[str, ...]
+    anchor_families: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateEnding:
-    """A telomeric cap the end may terminate in, with the evidence linking it."""
+    """A telomeric cap the end may terminate in, with the evidence linking it.
+
+    ``molecule_ids`` is the union of every molecule behind the candidate (legacy
+    `candidate_molecules` column); the typed fields separate how each supports it.
+    """
 
     port: str
     evidence: tuple[str, ...]
     family_ids: tuple[str, ...] = ()
     molecule_ids: tuple[str, ...] = ()
+    family_molecule_ids: tuple[str, ...] = ()
+    anchor_molecule_ids: tuple[str, ...] = ()
+    spanning: tuple[SpanningSupport, ...] = ()
+    paths: tuple[GraphPath, ...] = ()
 
     def format(self) -> str:
         return f"{self.port}[{','.join(self.evidence)}]"
@@ -137,7 +192,7 @@ class PhasedEndEvidence:
     consensus_placements: tuple[ConsensusPlacement, ...]
 
 
-def _sha256(path: Path) -> str:
+def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(DEFAULT_BUFFER_SIZE), b""):
@@ -145,7 +200,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_end_evidence(path: Path, primary_gfa: Path | None = None) -> PhasedEndEvidence:
+def load_end_evidence(path: Path, primary_gfa: Path | None = None, raw_gfa: Path | None = None) -> PhasedEndEvidence:
     """Load and validate a version-1 phased end-evidence JSON file."""
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, Mapping):
@@ -159,12 +214,17 @@ def load_end_evidence(path: Path, primary_gfa: Path | None = None) -> PhasedEndE
     graph_sha256 = data.get("graph_sha256")
     if not isinstance(graph_sha256, Mapping) or not isinstance(graph_sha256.get("primary"), str):
         raise ValueError("End-evidence JSON must include graph_sha256.primary")
-    if primary_gfa is not None:
-        actual_sha = _sha256(primary_gfa)
-        if graph_sha256["primary"] != actual_sha:
+    for layer, gfa in (("primary", primary_gfa), ("raw", raw_gfa)):
+        if gfa is None:
+            continue
+        expected = graph_sha256.get(layer)
+        if layer == "raw" and expected is None:
+            continue
+        actual_sha = sha256_file(gfa)
+        if expected != actual_sha:
             raise ValueError(
-                f"Primary GFA SHA-256 mismatch: end-evidence expects {graph_sha256['primary']}, "
-                f"but {primary_gfa} has {actual_sha}"
+                f"{layer.capitalize()} GFA SHA-256 mismatch: end-evidence expects {expected}, "
+                f"but {gfa} has {actual_sha}"
             )
 
     families: list[EndEvidenceFamily] = []
@@ -324,6 +384,109 @@ def _oriented_sequence(graph: BidirectedGraph, sym: str) -> str:
     return seq if sym.endswith("+") else reverse_complement(seq)
 
 
+def _compose(*strands: str) -> str:
+    """Strand of a chain of relative orientations."""
+    return "-" if sum(s == "-" for s in strands) % 2 else "+"
+
+
+def _flank_hit(hit: PafHit, port: SegmentPort) -> FlankHit:
+    forward = port.strand == Strand.FORWARD
+    start, end = (hit.tstart, hit.tend) if forward else (hit.tlen - hit.tend, hit.tlen - hit.tstart)
+    return FlankHit(
+        record=port.name,
+        orientation=port.strand.to_symbol(),
+        start=start,
+        end=end,
+        read_start=hit.qstart,
+        read_end=hit.qend,
+        aligned_strand="+" if (hit.strand == "+") == forward else "-",
+    )
+
+
+def _spanning_support(sr: SpanningRead, left: SegmentPort, right: SegmentPort, layer: str) -> SpanningSupport:
+    flanks = SpanningFlanks(
+        layer=layer,
+        walk_strand=sr.strand,
+        left=_flank_hit(sr.left_hit, left),
+        right=_flank_hit(sr.right_hit, right),
+        gap_start=sr.q_from,
+        gap_end=sr.q_to,
+    )
+    return SpanningSupport(sr.qname, (flanks,))
+
+
+def _merge_span(spans: dict[str, dict[str, SpanningSupport]], tel: str, support: SpanningSupport) -> None:
+    """Keep one support per molecule and junction, accumulating the layers that place it."""
+    by_molecule = spans.setdefault(tel, {})
+    prior = by_molecule.get(support.molecule_id)
+    if prior is None:
+        by_molecule[support.molecule_id] = support
+        return
+    extra = tuple(f for f in support.flanks if f not in prior.flanks)
+    by_molecule[support.molecule_id] = SpanningSupport(prior.molecule_id, prior.flanks + extra)
+
+
+def _path_order(item: tuple[tuple[str, tuple[str, ...]], set[str]]) -> tuple[bool, int, tuple[str, ...]]:
+    (layer, walk), _ = item
+    return (layer != "primary", len(walk), walk)
+
+
+def _paths_between(
+    graph: BidirectedGraph, start: str, goal: str, blocked: set[str], max_segments: int
+) -> list[tuple[str, ...]]:
+    """Shortest oriented walk from ``start`` to ``goal`` through each distinct first hop.
+
+    Distinct first hops keep the alternatives a shared repeat opens, at one
+    breadth-first search per hop rather than every simple path.
+    """
+    start_name = start[:-1]
+    found: set[tuple[str, ...]] = set()
+    for first in graph.neighbors(_port(start)):
+        first_sym = first.to_symbol()
+        if first.name in blocked or first.name == start_name:
+            continue
+        parent: dict[str, str | None] = {first_sym: None}
+        queue = deque([(first_sym, 2)])
+        while queue:
+            sym, size = queue.popleft()
+            if sym == goal:
+                walk = [sym]
+                while parent[walk[-1]] is not None:
+                    walk.append(parent[walk[-1]])  # type: ignore[arg-type]
+                found.add((start, *reversed(walk)))
+                break
+            if size >= max_segments:
+                continue
+            for nb in graph.neighbors(_port(sym)):
+                nxt = nb.to_symbol()
+                if nb.name in blocked or nb.name == start_name or nxt in parent:
+                    continue
+                parent[nxt] = sym
+                queue.append((nxt, size + 1))
+    return sorted(found, key=lambda w: (len(w), w))
+
+
+def _raw_ports(
+    sym: str,
+    placements: Iterable[ConsensusPlacement],
+    raw_by_cluster: Mapping[str, Sequence[ConsensusPlacement]],
+    clusters: set[str],
+) -> dict[str, set[str]]:
+    """Raw-graph ports equivalent to a primary port, through shared family consensus placements.
+
+    A family consensus placed on the primary record with strand ``p`` and on a raw
+    record with strand ``r`` fixes the raw record's orientation relative to the walk.
+    """
+    ports: dict[str, set[str]] = {}
+    for primary in placements:
+        if primary.cluster_id not in clusters:
+            continue
+        for raw in raw_by_cluster.get(primary.cluster_id, ()):
+            sign = _compose(sym[-1], primary.strand, raw.strand)
+            ports.setdefault(f"{raw.record}{sign}", set()).add(primary.cluster_id)
+    return ports
+
+
 def build_end_catalog(
     graph: BidirectedGraph,
     ledger_map: Mapping[str, Any],
@@ -333,6 +496,8 @@ def build_end_catalog(
     paf_hits: Sequence[PafHit] | None = None,
     policy: Policy = DEFAULT_POLICY,
     end_evidence: PhasedEndEvidence | None = None,
+    raw_graph: BidirectedGraph | None = None,
+    raw_paf_hits: Sequence[PafHit] | None = None,
 ) -> tuple[list[EndCatalogEntry], list[AmbiguityGroup]]:
     """Assess every end of the nominated chromosome objects.
 
@@ -344,6 +509,12 @@ def build_end_catalog(
         core_coverage: Median core depth used to call core-depth unitigs.
         paf_hits: Optional long-read alignments to the unitigs.
         policy: Thresholds shared with `finish`.
+        end_evidence: Optional phased telomere end evidence; a family supports a cap
+            only when it is also placed on the end's certain flank or anchored reads.
+        raw_graph: Optional raw unitig graph for raw-layer paths, reached through
+            families placed on both layers. A cap's raw record is identified only by
+            families placed on that cap and on none of the end's rival caps.
+        raw_paf_hits: Optional long-read alignments to the raw graph unitigs.
 
     Returns:
         Catalog entries ordered by object and side, and the ambiguity groups.
@@ -385,6 +556,7 @@ def build_end_catalog(
 
     families_by_id: dict[str, EndEvidenceFamily] = {}
     placements_by_record: dict[str, list[ConsensusPlacement]] = {}
+    raw_by_cluster: dict[str, list[ConsensusPlacement]] = {}
     records_by_cluster: dict[str, set[str]] = {}
     clusters_by_molecule: dict[str, set[str]] = {}
     if end_evidence is not None:
@@ -393,10 +565,15 @@ def build_end_catalog(
             for member in fam.members:
                 clusters_by_molecule.setdefault(member.molecule_id, set()).add(fam.cluster_id)
         for pl in end_evidence.consensus_placements:
-            if pl.source != "primary":
+            if pl.source == "raw":
+                raw_by_cluster.setdefault(pl.cluster_id, []).append(pl)
                 continue
             placements_by_record.setdefault(pl.record, []).append(pl)
             records_by_cluster.setdefault(pl.cluster_id, set()).add(pl.record)
+    raw_hits_by_target: dict[str, list[PafHit]] = {}
+    for hit in raw_paf_hits or ():
+        raw_hits_by_target.setdefault(hit.tname, []).append(hit)
+    max_segments = policy.ont.max_proposal_path_segments.value
 
     for entry in entries:
         if entry.horizon_reason is None:
@@ -404,7 +581,11 @@ def build_end_catalog(
         evidence: dict[str, list[str]] = {}
         candidate_families: dict[str, set[str]] = {}
         candidate_mols: dict[str, set[str]] = {}
+        family_mols: dict[str, set[str]] = {}
+        anchor_mols: dict[str, set[str]] = {}
+        spans: dict[str, dict[str, SpanningSupport]] = {}
         block: set[str] = set(entry.block_unitigs)
+        horizon = _port(entry.horizon_port)
 
         # Graph: everything reachable outward without re-entering a certain path or the core.
         seen: set[str] = set()
@@ -428,6 +609,8 @@ def build_end_catalog(
                 if spanning:
                     evidence.setdefault(tel, []).append(f"reads:{len(spanning)}")
                     candidate_mols.setdefault(tel, set()).update(sr.qname for sr in spanning)
+                    for sr in spanning:
+                        _merge_span(spans, tel, _spanning_support(sr, horizon, _port(tel), "primary"))
             anchored = _horizon_reads(entry, hits_by_target, policy)
             anchor_reads: dict[str, set[str]] = {}
             for hit, outward_from, outward_sign in anchored:
@@ -439,6 +622,7 @@ def build_end_catalog(
             for tel, reads in sorted(anchor_reads.items()):
                 evidence.setdefault(tel, []).append(f"read-anchor:{len(reads)}")
                 candidate_mols.setdefault(tel, set()).update(reads)
+                anchor_mols[tel] = reads
 
         oriented = _oriented_sequence(graph, entry.horizon_port)
         tip = tip_satellite_kmer(oriented, window, policy)
@@ -464,8 +648,8 @@ def build_end_catalog(
                 if has_rdna(name):
                     evidence.setdefault(tel, []).append("rdna")
 
+        entry_clusters: set[str] = set()
         if end_evidence is not None:
-            entry_clusters: set[str] = set()
             for port_sym in entry.certain_ports:
                 for pl in placements_by_record.get(port_sym[:-1], ()):
                     entry_clusters.add(pl.cluster_id)
@@ -477,16 +661,53 @@ def build_end_catalog(
                     if name in records_by_cluster.get(cid, ()):
                         evidence.setdefault(tel, [])
 
+            # A family supports a cap for this end only through a family placed on the
+            # end's flank; a family seen only on the cap says nothing about this end.
             for tel in list(evidence):
                 for pl in placements_by_record.get(tel[:-1], ()):
                     cid = pl.cluster_id
+                    if cid not in entry_clusters:
+                        continue
                     ev_tag = f"family:{cid}"
                     if ev_tag not in evidence[tel]:
                         evidence[tel].append(ev_tag)
                     candidate_families.setdefault(tel, set()).add(cid)
                     fam = families_by_id.get(cid)
                     if fam is not None:
-                        candidate_mols.setdefault(tel, set()).update(m.molecule_id for m in fam.members)
+                        members = {m.molecule_id for m in fam.members}
+                        family_mols.setdefault(tel, set()).update(members)
+                        candidate_mols.setdefault(tel, set()).update(members)
+
+        found_paths: dict[str, dict[tuple[str, tuple[str, ...]], set[str]]] = {}
+        for tel in evidence:
+            for walk in _paths_between(graph, entry.horizon_port, tel, certain_units, max_segments):
+                found_paths.setdefault(tel, {})[("primary", walk)] = set()
+
+        if raw_graph is not None and end_evidence is not None:
+            flank_ports = _raw_ports(
+                entry.horizon_port,
+                placements_by_record.get(entry.horizon_port[:-1], ()),
+                raw_by_cluster,
+                entry_clusters,
+            )
+            cap_clusters = {t: {pl.cluster_id for pl in placements_by_record.get(t[:-1], ())} for t in evidence}
+            for tel in evidence:
+                # A family placed on rival caps cannot say which raw record is this cap's equivalent.
+                specific = cap_clusters[tel] - set().union(*(c for t, c in cap_clusters.items() if t != tel))
+                distal_ports = _raw_ports(tel, placements_by_record.get(tel[:-1], ()), raw_by_cluster, specific)
+                for flank_sym, flank_clusters in sorted(flank_ports.items()):
+                    for distal_sym, distal_clusters in sorted(distal_ports.items()):
+                        if flank_sym[:-1] == distal_sym[:-1]:
+                            continue
+                        anchors = flank_clusters | distal_clusters
+                        for walk in _paths_between(raw_graph, flank_sym, distal_sym, set(), max_segments):
+                            found_paths.setdefault(tel, {}).setdefault(("raw", walk), set()).update(anchors)
+                        subset = raw_hits_by_target.get(flank_sym[:-1], []) + raw_hits_by_target.get(
+                            distal_sym[:-1], []
+                        )
+                        for sr in engine.collect_spanning_reads(subset, flank_sym, distal_sym):
+                            _merge_span(spans, tel, _spanning_support(sr, _port(flank_sym), _port(distal_sym), "raw"))
+                            candidate_mols.setdefault(tel, set()).add(sr.qname)
 
         entry.candidates = [
             CandidateEnding(
@@ -494,6 +715,13 @@ def build_end_catalog(
                 tuple(ev),
                 family_ids=tuple(sorted(candidate_families.get(p, ()))),
                 molecule_ids=tuple(sorted(candidate_mols.get(p, ()))),
+                family_molecule_ids=tuple(sorted(family_mols.get(p, ()))),
+                anchor_molecule_ids=tuple(sorted(anchor_mols.get(p, ()))),
+                spanning=tuple(spans.get(p, {})[m] for m in sorted(spans.get(p, {}))),
+                paths=tuple(
+                    GraphPath(layer, walk, tuple(sorted(anchors)))
+                    for (layer, walk), anchors in sorted(found_paths.get(p, {}).items(), key=_path_order)
+                ),
             )
             for p, ev in sorted(evidence.items())
         ]
@@ -724,6 +952,254 @@ def emit_end_catalog(entries: Sequence[EndCatalogEntry], groups: Sequence[Ambigu
             )
 
 
+CANDIDATES_VERSION = 1
+CANDIDATES_FILE = "end_candidates.json"
+_EVIDENCE_TYPE = {
+    "graph": "graph",
+    "reads": "spanning",
+    "read-anchor": "anchor",
+    "family": "family",
+    "satellite-kmer": "satellite-kmer",
+    "rdna": "rdna",
+}
+_LAYER_GRAPH = {"primary": "graph", "raw": "raw-graph"}
+
+
+def _candidate_id(entry: EndCatalogEntry, cand: CandidateEnding) -> str:
+    return f"{entry.end_id}>{cand.port}"
+
+
+def _evidence_types(cand: CandidateEnding) -> list[str]:
+    types = {_EVIDENCE_TYPE.get(tag.split(":", 1)[0], tag) for tag in cand.evidence}
+    if cand.family_ids:
+        types.add("family")
+    if cand.anchor_molecule_ids:
+        types.add("anchor")
+    if cand.spanning:
+        types.add("spanning")
+    types.update(_LAYER_GRAPH[p.layer] for p in cand.paths)
+    return sorted(types)
+
+
+def _rivals(pairs: Sequence[tuple[EndCatalogEntry, CandidateEnding]]) -> dict[str, list[str]]:
+    """Rivals of every candidate: other caps of the same end, and other ends claiming the same cap."""
+    return {
+        _candidate_id(e, c): [
+            _candidate_id(oe, oc) for oe, oc in pairs if oc is not c and (oe is e or oc.port == c.port)
+        ]
+        for e, c in pairs
+    }
+
+
+def _assess(pairs: Sequence[tuple[EndCatalogEntry, CandidateEnding]]) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Classify each candidate against its rivals using only molecules that discriminate.
+
+    Family support is shared by every member of a repeat family and never
+    discriminates. A candidate is ``unique`` without rivals, ``preferred`` when it
+    has spanning molecules that span no rival's junction and no rival has such
+    molecules of its own, ``alternative`` to a preferred rival, else ``ambiguous``.
+    Without rivals it is still ``ambiguous`` when its end shares unresolved unitigs
+    with another end and no molecule spans its junction: the shared region leaves a
+    fusion interpretation open.
+    """
+    rivals = _rivals(pairs)
+    spanning = {_candidate_id(e, c): {s.molecule_id for s in c.spanning} for e, c in pairs}
+    shared = {_candidate_id(e, c) for e, c in pairs if e.category == EndCategory.SHARED}
+    own = {cid: spanning[cid] - set().union(*(spanning[r] for r in rivals[cid])) for cid in rivals}
+    status: dict[str, str] = {}
+    for cid, others in rivals.items():
+        if not others:
+            status[cid] = "ambiguous" if cid in shared and not spanning[cid] else "unique"
+        elif own[cid] and not any(own[r] for r in others):
+            status[cid] = "preferred"
+    for cid, others in rivals.items():
+        if cid not in status:
+            status[cid] = "alternative" if any(status.get(r) == "preferred" for r in others) else "ambiguous"
+    return status, rivals
+
+
+def _horizon_span(entry: EndCatalogEntry, agp_records: Sequence[Any]) -> dict[str, Any] | None:
+    unit = entry.horizon_port[:-1]
+    hits = [
+        r
+        for r in agp_records
+        if r.object_id == entry.object_id and r.component_type == "W" and str(r.component_id) == unit
+    ]
+    if not hits:
+        return None
+    pick = min if entry.side == "5p" else max
+    rec = pick(hits, key=lambda r: r.part_number)
+    return {"object_id": rec.object_id, "start": rec.object_beg, "end": rec.object_end, "orientation": rec.orientation}
+
+
+def _span_json(support: SpanningSupport) -> dict[str, Any]:
+    return {
+        "molecule_id": support.molecule_id,
+        "layers": sorted({f.layer for f in support.flanks}),
+        "flanks": [
+            {
+                "layer": f.layer,
+                "walk_strand": f.walk_strand,
+                "left": asdict(f.left),
+                "right": asdict(f.right),
+                "gap": {"read_start": f.gap_start, "read_end": f.gap_end},
+            }
+            for f in support.flanks
+        ],
+    }
+
+
+def _placement_json(pl: ConsensusPlacement) -> dict[str, Any]:
+    return {
+        "cluster_id": pl.cluster_id,
+        "source": pl.source,
+        "record": pl.record,
+        "strand": pl.strand,
+        "start": pl.start,
+        "end": pl.end,
+        "target_bp": pl.target_bp,
+        "consensus_start": pl.consensus_start,
+        "consensus_end": pl.consensus_end,
+        "mapq": pl.mapq,
+    }
+
+
+def build_end_candidates(
+    entries: Sequence[EndCatalogEntry],
+    agp_records: Sequence[Any],
+    end_evidence: PhasedEndEvidence | None,
+    sources: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Machine-readable graph proposals anchored to the named chromosome ends.
+
+    Every competing candidate is kept. ``status`` says whether the data separate it
+    from its rivals; ``family`` support never does.
+    """
+    open_entries = [e for e in entries if e.horizon_reason is not None]
+    pairs = [(e, c) for e in open_entries for c in e.candidates]
+    status, rivals = _assess(pairs)
+    placements = end_evidence.consensus_placements if end_evidence is not None else ()
+    raw_clusters = {pl.cluster_id for pl in placements if pl.source == "raw"}
+
+    ends: list[dict[str, Any]] = []
+    for entry in open_entries:
+        candidates: list[dict[str, Any]] = []
+        for cand in entry.candidates:
+            cid = _candidate_id(entry, cand)
+            candidates.append(
+                {
+                    "candidate_id": cid,
+                    "distal_port": cand.port,
+                    "status": status[cid],
+                    "competing_candidate_ids": rivals[cid],
+                    "physical_support": bool(cand.spanning or cand.anchor_molecule_ids or cand.paths),
+                    "evidence_types": _evidence_types(cand),
+                    "legacy_evidence": list(cand.evidence),
+                    "family": {
+                        "cluster_ids": list(cand.family_ids),
+                        "molecule_ids": list(cand.family_molecule_ids),
+                        "layers": (["primary"] if cand.family_ids else [])
+                        + (["raw"] if raw_clusters.intersection(cand.family_ids) else []),
+                    },
+                    "anchors": {"molecule_ids": list(cand.anchor_molecule_ids)},
+                    "spanning": {
+                        "molecule_ids": [s.molecule_id for s in cand.spanning],
+                        "junction_molecules": [_span_json(s) for s in cand.spanning],
+                    },
+                    "paths": [
+                        {
+                            "path_id": f"{cid}#{p.layer}{i}",
+                            "layer": p.layer,
+                            "ports": list(p.ports),
+                            "anchor_families": list(p.anchor_families),
+                        }
+                        for i, p in enumerate(cand.paths)
+                    ],
+                    "distal_placements": [
+                        _placement_json(pl)
+                        for pl in placements
+                        if pl.source == "primary" and pl.record == cand.port[:-1] and pl.cluster_id in cand.family_ids
+                    ],
+                }
+            )
+        record: dict[str, Any] = {
+            "end_id": entry.end_id,
+            "object_id": entry.object_id,
+            "side": entry.side,
+            "category": entry.category.value,
+            "horizon": {
+                "port": entry.horizon_port,
+                "reason": entry.horizon_reason.value if entry.horizon_reason else None,
+                "reference": _horizon_span(entry, agp_records),
+                "certain_joins": list(entry.certain_joins),
+            },
+            "candidates": candidates,
+        }
+        if entry.horizon_reason == HorizonReason.RDNA:
+            record["rdna"] = {
+                "flank_linkage": {
+                    "state": "confirmed",
+                    "port": entry.horizon_port,
+                    "certain_joins": list(entry.certain_joins),
+                    "reads_at_horizon": entry.reads_at_horizon,
+                },
+                "array": {"sequence": "unresolved", "copy_order": "unresolved", "linkage": entry.finish_linkage},
+                "distal_flank_linkage": {
+                    _candidate_id(entry, c): "confirmed" if c.spanning else "unconfirmed"
+                    for c in entry.candidates
+                    if "rdna" in c.evidence
+                },
+            }
+        ends.append(record)
+
+    families: list[dict[str, Any]] = []
+    if end_evidence is not None:
+        for fam in end_evidence.families:
+            linked = [(e, c) for e, c in pairs if fam.cluster_id in c.family_ids]
+            if not linked:
+                continue
+            by_end: dict[str, str | None] = {}
+            for e, c in linked:
+                cid = _candidate_id(e, c)
+                if status[cid] in ("unique", "preferred"):
+                    by_end[e.end_id] = cid
+                else:
+                    by_end.setdefault(e.end_id, None)
+            tracts = [m.tract_end - m.tract_start for m in fam.members]
+            families.append(
+                {
+                    "cluster_id": fam.cluster_id,
+                    "end_ids": sorted(by_end),
+                    "candidate_ids": sorted(_candidate_id(e, c) for e, c in linked),
+                    "distal_ports": sorted({c.port for _, c in linked}),
+                    "assignment": "assigned" if all(v is not None for v in by_end.values()) else "unassigned",
+                    "assignment_by_end": dict(sorted(by_end.items())),
+                    "n_molecules": len({m.molecule_id for m in fam.members}),
+                    "member_tract_bp": {"min": min(tracts), "max": max(tracts)} if tracts else None,
+                    "observed_placements": [
+                        _placement_json(pl) for pl in placements if pl.cluster_id == fam.cluster_id
+                    ],
+                }
+            )
+
+    return {
+        "version": CANDIDATES_VERSION,
+        "coordinates": {
+            "flank": "zero-based half-open on the flank sequence in the walk orientation of the listed port",
+            "reference": "AGP 1-based closed positions on the object in the reference FASTA",
+            "placements": "zero-based half-open on forward sequences",
+        },
+        "sources": dict(sources),
+        "ends": ends,
+        "families": families,
+    }
+
+
+def emit_end_candidates(payload: Mapping[str, Any], out_dir: Path) -> None:
+    """Write `end_candidates.json` into ``out_dir``."""
+    (out_dir / CANDIDATES_FILE).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 __all__ = [
     "AmbiguityGroup",
     "CandidateEnding",
@@ -732,10 +1208,17 @@ __all__ = [
     "EndCategory",
     "EndEvidenceFamily",
     "EndEvidenceMember",
+    "FlankHit",
+    "GraphPath",
     "HaplotypePattern",
     "HorizonReason",
     "PhasedEndEvidence",
+    "SpanningFlanks",
+    "SpanningSupport",
+    "build_end_candidates",
     "build_end_catalog",
+    "emit_end_candidates",
     "emit_end_catalog",
     "load_end_evidence",
+    "sha256_file",
 ]

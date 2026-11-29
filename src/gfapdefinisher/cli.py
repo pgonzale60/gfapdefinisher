@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from gfapdefinisher.annotations import aggregate_node_annotations
-from gfapdefinisher.catalog import build_end_catalog, emit_end_catalog, load_end_evidence
+from gfapdefinisher.catalog import (
+    build_end_candidates,
+    build_end_catalog,
+    emit_end_candidates,
+    emit_end_catalog,
+    load_end_evidence,
+    sha256_file,
+)
 from gfapdefinisher.cigar import parse_dovetail_overlap_len
 from gfapdefinisher.classifier import _lookup_evidence, compute_core_coverage
 from gfapdefinisher.curation import curate
@@ -206,6 +213,20 @@ def create_parser() -> argparse.ArgumentParser:
         default=None,
         dest="end_evidence",
         help="Optional path to phased telomere end-evidence JSON",
+    )
+    finish_parser.add_argument(
+        "--raw-gfa",
+        type=Path,
+        default=None,
+        dest="raw_gfa",
+        help="Optional raw unitig GFA for raw-layer end candidate paths (needs --end-evidence)",
+    )
+    finish_parser.add_argument(
+        "--raw-ont-paf",
+        type=Path,
+        default=None,
+        dest="raw_ont_paf",
+        help="Optional long-read PAF against the raw GFA, for molecules spanning raw-layer junctions",
     )
 
     curate_parser = subparsers.add_parser("curate", help="Reproduce a reviewed chromosome assembly from a recipe")
@@ -1578,10 +1599,20 @@ def run_report(args: argparse.Namespace) -> None:
         emit_tsv_ledger(ledger, sys.stdout)
 
 
+def _source_identity(path: Path) -> dict[str, str]:
+    return {"path": str(path), "sha256": sha256_file(path)}
+
+
 def run_finish(args: argparse.Namespace) -> None:
     """Execute the finish subcommand."""
+    raw_gfa = getattr(args, "raw_gfa", None)
+    raw_ont_paf = getattr(args, "raw_ont_paf", None)
+    if raw_ont_paf is not None and raw_gfa is None:
+        raise SystemExit("error: --raw-ont-paf requires --raw-gfa")
+    if raw_gfa is not None and getattr(args, "end_evidence", None) is None:
+        raise SystemExit("error: --raw-gfa requires --end-evidence to anchor raw records to the primary ends")
     end_evidence = (
-        load_end_evidence(args.end_evidence, primary_gfa=args.gfa)
+        load_end_evidence(args.end_evidence, primary_gfa=args.gfa, raw_gfa=raw_gfa)
         if getattr(args, "end_evidence", None) is not None
         else None
     )
@@ -1802,8 +1833,25 @@ def run_finish(args: argparse.Namespace) -> None:
             core_coverage=core_coverage,
             paf_hits=list(parse_paf_hits(args.ont_paf)) if args.ont_paf is not None else None,
             end_evidence=end_evidence,
+            raw_graph=load_gfa(raw_gfa) if raw_gfa is not None else None,
+            raw_paf_hits=list(parse_paf_hits(raw_ont_paf)) if raw_ont_paf is not None else None,
         )
         emit_end_catalog(catalog_entries, catalog_groups, args.out_dir)
+        candidate_sources = {
+            "primary_gfa": _source_identity(args.gfa),
+            "reference_fasta": _source_identity(fasta_target),
+        }
+        for key, path in (
+            ("raw_gfa", raw_gfa),
+            ("end_evidence", getattr(args, "end_evidence", None)),
+            ("ont_paf", args.ont_paf),
+            ("raw_ont_paf", raw_ont_paf),
+        ):
+            if path is not None:
+                candidate_sources[key] = _source_identity(path)
+        emit_end_candidates(
+            build_end_candidates(catalog_entries, agp_records, end_evidence, candidate_sources), args.out_dir
+        )
 
     excluded_target: Path
     if args.excluded_fasta is not None and not isinstance(args.excluded_fasta, bool):

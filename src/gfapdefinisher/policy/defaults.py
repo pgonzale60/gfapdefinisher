@@ -113,6 +113,12 @@ class OntBridgingPolicy:
         provenance="Benchmark terminal-evidence audits in docs/; issue #80",
         provisional=True,
     )
+    max_proposal_path_segments: PolicyValue[int] = PolicyValue(
+        value=12,
+        justification="Maximum number of oriented segments in a horizon-to-cap graph path reported by the end candidates output. Bounds the search through collapsed repeat tangles, where a longer path carries no more information about the physical junction than the reachability already reported.",
+        provenance="Issue #84; chosen above the two-hop somatic cap search so short linkers and bubbles stay reportable",
+        provisional=True,
+    )
 
 
 @dataclass(frozen=True)
