@@ -3,7 +3,9 @@ name = "gfapdefinisher"
 version = "0.1.0"
 description = "Biologically informed Hifiasm GFA harness for automated germline T2T and outcrosser nematode assemblies"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "networkx>=3.0",
     "pyfaidx>=0.7.0",
@@ -24,7 +26,7 @@ dev = [
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
@@ -38,6 +40,7 @@ select = [
 ]
 ignore = [
     "E501",  # Line too long (handled by formatter)
+    "UP042", # str+Enum to StrEnum changes str()/format() output; not part of the packaging change
 ]
 
 [tool.pytest.ini_options]
