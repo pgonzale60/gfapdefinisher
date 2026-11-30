@@ -49,5 +49,7 @@ singularity exec docker://ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7b5986
 | DF5120 `test_full` (LSF 886790, fresh extraction of `df5120-validation-v1.tar`, pipeline `ddd1b3c`) | `GFAPDEFINISHER` task completed; `scripts/verify_release_example.py` passed: assembly, AGP, components, mitochondrial FASTA, applied HiFi patch and cohort summary match the frozen example |
 | Evidence paths in that task | `inputs.json`: mode `reviewed_replay` (curate recipe replay), `native_phase_evidence: true` (`finish --end-evidence`), `raw_gfa`, `raw_ont_paf`, `ont_reads`, `hifi_reads` |
 
-Not verified: Apptainer (not installed on the test hosts). The Singularity run used a SIF built from a
-`docker save` archive of the image because the GHCR package was private; a registry pull by digest is unverified.
+| Registry pull by digest, Farm22 Singularity 3.11.4 | `singularity pull docker://ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7…` succeeded anonymously; tools resolve from a clean `PATH` |
+| DF5120 `test_full` with the module's own pinned container, no SIF override (LSF 888838, `-resume`, only `GFAPDEFINISHER` re-executed, pipeline `ddd1b3c`) | Nextflow pulled the digest from GHCR; `verify_release_example.py` passed against the frozen example |
+
+Not verified: Apptainer (not installed on the test hosts).
