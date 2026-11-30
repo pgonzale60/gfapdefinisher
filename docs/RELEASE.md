@@ -39,3 +39,15 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
 singularity exec docker://ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7b59861559160d974c9df4e0d9227df6d500526fd95c47667d943beb9 \
     gfapdefinisher --help          # apptainer exec works the same way
 ```
+
+## Validation record
+
+| Check | Result |
+| --- | --- |
+| Docker (amd64, uid 1234, read-only rootfs) | `finish --end-evidence`, `curate --recipe`, `report`, seqkit and minimap2 ran on the DF5120 benchmark files |
+| Singularity 3.11.4, Farm22, clean `PATH`, no wrapper | `gfapdefinisher`, minimap2 2.30-r1287 and seqkit v2.10.0 resolve inside the image |
+| DF5120 `test_full` (LSF 886790, fresh extraction of `df5120-validation-v1.tar`, pipeline `ddd1b3c`) | `GFAPDEFINISHER` task completed; `scripts/verify_release_example.py` passed: assembly, AGP, components, mitochondrial FASTA, applied HiFi patch and cohort summary match the frozen example |
+| Evidence paths in that task | `inputs.json`: mode `reviewed_replay` (curate recipe replay), `native_phase_evidence: true` (`finish --end-evidence`), `raw_gfa`, `raw_ont_paf`, `ont_reads`, `hifi_reads` |
+
+Not verified: Apptainer (not installed on the test hosts). The Singularity run used a SIF built from a
+`docker save` archive of the image because the GHCR package was private; a registry pull by digest is unverified.
