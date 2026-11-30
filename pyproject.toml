@@ -40,6 +40,7 @@ select = [
 ]
 ignore = [
     "E501",  # Line too long (handled by formatter)
+    "UP042", # str+Enum to StrEnum changes str()/format() output; not part of the packaging change
 ]
 
 [tool.pytest.ini_options]
