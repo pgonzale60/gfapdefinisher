@@ -5,6 +5,7 @@ on:
   push:
     tags: ["v*"]
     branches: ["release/**"]
+    paths: [Containerfile, requirements.lock, pyproject.toml, README.md, LICENSE, "src/**"]
 
 jobs:
   image:
