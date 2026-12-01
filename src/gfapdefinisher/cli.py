@@ -58,6 +58,7 @@ from gfapdefinisher.resolutions import (
 )
 from gfapdefinisher.resolver import (
     OntBridgingEngine,
+    PafHit,
     SatelliteGapResolution,
     _parse_port_spec,
     parse_paf_hits,
@@ -1651,23 +1652,44 @@ def run_finish(args: argparse.Namespace) -> None:
             reads_sequences=args.ont_reads,
         )
 
-        for rec in end_state_records:
+        dropout_recs = [
+            rec
+            for rec in end_state_records
             if (
                 rec.state == EndState.END_SOMATIC_MISSING
                 and rec.somatic_port
                 and rec.germline_port
                 and not engine._has_terminal_telomere(rec.germline_port)
-            ):
+            )
+        ]
+        if dropout_recs:
+            dropout_targets: set[str] = set()
+            dropout_specs: list[tuple[EndStateRecord, SegmentPort, SegmentPort, SegmentPort, set[str]]] = []
+            for rec in dropout_recs:
+                assert rec.germline_port is not None and rec.somatic_port is not None
                 stem_p = SegmentPort(rec.chrom, Strand.FORWARD if rec.side == "3p" else Strand.REVERSE)
                 g_name, g_strand = _parse_port_spec(rec.germline_port)
                 s_name, s_strand = _parse_port_spec(rec.somatic_port)
+                g_port = SegmentPort(g_name, g_strand)
+                s_port = SegmentPort(s_name, s_strand)
+                cand_names = {stem_p.name, g_port.name} | {t.name for t in engine._find_distal_germline_targets(g_port)}
+                for name in cand_names:
+                    dropout_targets.update((name, f"{name}+", f"{name}-"))
+                dropout_specs.append((rec, stem_p, g_port, s_port, cand_names))
+
+            dropout_hits_by_target: dict[str, list[PafHit]] = defaultdict(list)
+            for hit in parse_paf_hits(args.ont_paf, target_names=dropout_targets, include_tags=False):
+                dropout_hits_by_target[hit.tname.rstrip("+-")].append(hit)
+
+            for rec, stem_p, g_port, s_port, cand_names in dropout_specs:
+                rec_hits = [h for name in cand_names for h in dropout_hits_by_target.get(name, ())]
                 d_qrec, d_erec, d_seq = engine.resolve_somatic_dropout(
                     chrom=rec.chrom,
                     side=rec.side,
                     stem_port=stem_p,
-                    germline_port=SegmentPort(g_name, g_strand),
-                    somatic_port=SegmentPort(s_name, s_strand),
-                    paf_path=args.ont_paf,
+                    germline_port=g_port,
+                    somatic_port=s_port,
+                    paf_path=rec_hits,
                     reads_fasta=args.ont_reads,
                     core_coverage_bp_median=rec.core_coverage_bp_median,
                     somatic_depth_ratio=rec.somatic_depth_ratio,
@@ -1831,10 +1853,10 @@ def run_finish(args: argparse.Namespace) -> None:
             agp_records=agp_records,
             orphan_caps=orphan_caps,
             core_coverage=core_coverage,
-            paf_hits=list(parse_paf_hits(args.ont_paf)) if args.ont_paf is not None else None,
             end_evidence=end_evidence,
             raw_graph=load_gfa(raw_gfa) if raw_gfa is not None else None,
-            raw_paf_hits=list(parse_paf_hits(raw_ont_paf)) if raw_ont_paf is not None else None,
+            paf_path=args.ont_paf,
+            raw_paf_path=raw_ont_paf,
         )
         emit_end_catalog(catalog_entries, catalog_groups, args.out_dir)
         candidate_sources = {

@@ -1368,3 +1368,101 @@ def test_resolve_subtelomeric_satellite_caps_emits_satellite_kmer():
     assert q.agp_component_type == "U"
     assert q.length_median_bp == 100
     assert q.unitig_ids == ("anchor_sat", "cap_sat")
+
+
+def test_parse_paf_hits_filters_by_target_qname_and_tags(tmp_path: Path):
+    """Verify parse_paf_hits filters by target_names/qnames and skips tags when include_tags=False."""
+    import gzip
+
+    from gfapdefinisher.resolver import parse_paf_hits
+
+    paf_content = "\n".join(
+        [
+            _make_paf_line("r1", 20000, 100, 2000, "+", "utg_keep", 50000, 0, 1900) + "\ttp:A:P\tNM:i:0",
+            _make_paf_line("r2", 20000, 100, 2000, "+", "utg_drop", 50000, 0, 1900) + "\ttp:A:P\tNM:i:0",
+            _make_paf_line("r3", 20000, 100, 2000, "+", "utg_keep", 50000, 0, 1900) + "\ttp:A:S\tNM:i:2",
+        ]
+    )
+    paf_path = tmp_path / "test.paf"
+    paf_path.write_text(paf_content + "\n")
+    gz_path = tmp_path / "test.paf.gz"
+    with gzip.open(gz_path, "wt", encoding="utf-8") as handle:
+        handle.write(paf_content + "\n")
+
+    for src in (paf_path, gz_path):
+        hits = list(parse_paf_hits(src, target_names={"utg_keep"}, include_tags=False))
+        assert [h.qname for h in hits] == ["r1", "r3"]
+        assert all(h.tags == {} for h in hits)
+
+        q_hits = list(parse_paf_hits(src, target_names={"utg_keep"}, qnames={"r3"}))
+        assert [h.qname for h in q_hits] == ["r3"]
+        assert q_hits[0].tags.get("tp") == "tp:A:S"
+
+        assert list(parse_paf_hits(src, target_names=set())) == []
+
+
+def test_identify_and_resolve_gaps_streams_filtered_paf_file(tmp_path: Path):
+    """Verify identify_and_resolve_gaps streams a PAF file and ignores unrelated background hits."""
+    graph = BidirectedGraph()
+    graph.add_segment("chr_anchor", 50000)
+    graph.add_segment("cap_tel", 15000)
+
+    ledger = {
+        "cap_tel+": EndEvidence(
+            segment_name="cap_tel",
+            end="3p",
+            port=SegmentPort("cap_tel", Strand.PLUS),
+            length=15000,
+            depth=5.0,
+            degree=0,
+            is_tip=True,
+            outgoing_neighbors=(),
+            has_terminal_telomere=True,
+            usco_hit_count=0,
+        ),
+        "cap_tel-": EndEvidence(
+            segment_name="cap_tel",
+            end="5p",
+            port=SegmentPort("cap_tel", Strand.MINUS),
+            length=15000,
+            depth=5.0,
+            degree=0,
+            is_tip=True,
+            outgoing_neighbors=(),
+            has_terminal_telomere=False,
+            usco_hit_count=0,
+        ),
+    }
+
+    engine = OntBridgingEngine(graph=graph, ledger=ledger)
+    initial_end = EndStateRecord(
+        feature_id="end_chr1_3p",
+        chrom="I",
+        side="3p",
+        state=EndState.END_SOMATIC_MISSING,
+        somatic_port="chr1_som+",
+        germline_port="chr_anchor+",
+        resolved=False,
+    )
+
+    lines = [
+        _make_paf_line(f"bg_{i}", 20000, 100, 2000, "+", f"unrelated_{i % 50}", 50000, 0, 1900) + "\ttp:A:P"
+        for i in range(500)
+    ]
+    for r in ("r1", "r2", "r3"):
+        lines.append(_make_paf_line(r, 20000, 1000, 2500, "+", "chr_anchor", 50000, 48500, 50000))
+        lines.append(_make_paf_line(r, 20000, 4000, 5500, "+", "cap_tel", 15000, 0, 1500))
+
+    paf_path = tmp_path / "reads.paf"
+    paf_path.write_text("\n".join(lines) + "\n")
+
+    end_states, quirks = engine.identify_and_resolve_gaps(
+        paf_source=paf_path,
+        end_states=[initial_end],
+        quirks=[],
+    )
+    assert len(end_states) == 1
+    assert end_states[0].resolved is True
+    assert end_states[0].germline_port == "cap_tel+"
+    assert len(quirks) == 1
+    assert quirks[0].spanning_read_count == 3

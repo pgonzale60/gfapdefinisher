@@ -10,9 +10,11 @@ ResolutionRecord and EndStateRecord instances.
 from __future__ import annotations
 
 import gzip
+import io
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
@@ -128,20 +130,22 @@ class PafHit:
     tags: dict[str, str] = field(default_factory=dict)
 
     @classmethod
-    def from_line(cls, line: str) -> PafHit:
+    def from_line(cls, line: str, *, include_tags: bool = True) -> PafHit:
         """Parse a single PAF format line into a PafHit instance.
 
         Format column indices (0..11) adhere to standard PAF format specifications.
         """
-        parts = line.rstrip("\r\n").split("\t")
+        stripped = line.rstrip("\r\n")
+        parts = stripped.split("\t") if include_tags else stripped.split("\t", 12)
         if len(parts) < 12:
             raise ValueError(f"Malformed PAF line: expected >= 12 columns, got {len(parts)}")
 
         tags: dict[str, str] = {}
-        for tag_str in parts[12:]:
-            if ":" in tag_str:
-                tag_name = tag_str.split(":", 1)[0]
-                tags[tag_name] = tag_str
+        if include_tags:
+            for tag_str in parts[12:]:
+                if ":" in tag_str:
+                    tag_name = tag_str.split(":", 1)[0]
+                    tags[tag_name] = tag_str
 
         return cls(
             qname=parts[0],
@@ -170,34 +174,63 @@ class PafHit:
         return max(0, self.tstart)
 
 
-def parse_paf_hits(paf_file: Path | str | TextIO | Iterable[str]) -> Iterator[PafHit]:
+def _iter_paf_lines(
+    lines: Iterable[str],
+    *,
+    target_names: AbstractSet[str] | None = None,
+    qnames: AbstractSet[str] | None = None,
+    include_tags: bool = True,
+) -> Iterator[PafHit]:
+    """Stream and optionally pre-filter PAF lines by target or query name before full parsing."""
+    pre_filter = target_names is not None or qnames is not None
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if pre_filter:
+            parts = s.split("\t", 6)
+            if len(parts) < 6:
+                raise ValueError(f"Malformed PAF line: expected >= 12 columns, got {len(parts)}")
+            if qnames is not None and parts[0] not in qnames:
+                continue
+            if target_names is not None and parts[5] not in target_names:
+                continue
+        yield PafHit.from_line(s, include_tags=include_tags)
+
+
+def parse_paf_hits(
+    paf_file: Path | str | TextIO | Iterable[str],
+    *,
+    target_names: AbstractSet[str] | None = None,
+    qnames: AbstractSet[str] | None = None,
+    include_tags: bool = True,
+) -> Iterator[PafHit]:
     """Stream PAF records lazily with minimal memory footprint.
 
     Args:
         paf_file: Input file path, open text stream, or line iterable.
+        target_names: Optional set of target names (column 6) to retain; non-matching
+            lines are skipped before full parsing.
+        qnames: Optional set of query read names (column 1) to retain; non-matching
+            lines are skipped before full parsing.
+        include_tags: Whether to parse optional SAM-style tags (columns 13+).
 
     Yields:
         Parsed PafHit records line by line.
     """
+    if (target_names is not None and len(target_names) == 0) or (qnames is not None and len(qnames) == 0):
+        return
+
     if isinstance(paf_file, str | Path):
         path = Path(paf_file)
         if str(path).endswith(".gz"):
             with gzip.open(path, "rt", encoding="utf-8") as handle:
-                for line in handle:
-                    s = line.strip()
-                    if s and not s.startswith("#"):
-                        yield PafHit.from_line(s)
+                yield from _iter_paf_lines(handle, target_names=target_names, qnames=qnames, include_tags=include_tags)
         else:
             with open(path, encoding="utf-8") as handle:
-                for line in handle:
-                    s = line.strip()
-                    if s and not s.startswith("#"):
-                        yield PafHit.from_line(s)
+                yield from _iter_paf_lines(handle, target_names=target_names, qnames=qnames, include_tags=include_tags)
     else:
-        for line in paf_file:
-            s = line.strip()
-            if s and not s.startswith("#"):
-                yield PafHit.from_line(s)
+        yield from _iter_paf_lines(paf_file, target_names=target_names, qnames=qnames, include_tags=include_tags)
 
 
 @dataclass(slots=True, frozen=True)
@@ -439,12 +472,12 @@ class OntBridgingEngine:
     ) -> set[str]:
         """Collect read IDs (qnames) that bridge candidate port pairs."""
         source_iterable: Iterable[str | PafHit]
-        if isinstance(paf_source, str | Path | TextIO):
-            source_iterable = parse_paf_hits(paf_source)
+        if isinstance(paf_source, str | Path | io.TextIOBase):
+            source_iterable = parse_paf_hits(paf_source, include_tags=False)
         else:
             source_iterable = paf_source
 
-        all_hits: list[PafHit] = []
+        hits_by_target: dict[str, list[PafHit]] = defaultdict(list)
         hits_by_read: dict[str, list[PafHit]] = defaultdict(list)
         for item in source_iterable:
             if isinstance(item, PafHit):
@@ -453,13 +486,17 @@ class OntBridgingEngine:
                 s = item.strip()
                 if not s or s.startswith("#"):
                     continue
-                hit = PafHit.from_line(s)
-            all_hits.append(hit)
+                hit = PafHit.from_line(s, include_tags=False)
+            hits_by_target[hit.tname.rstrip("+-")].append(hit)
             hits_by_read[hit.qname].append(hit)
 
         pair_counts: dict[tuple[str, str], int] = defaultdict(int)
         for read_hits in hits_by_read.values():
+            if len(read_hits) < 2:
+                continue
             targets = sorted({h.tname for h in read_hits})
+            if len(targets) < 2:
+                continue
             for i in range(len(targets)):
                 for j in range(i + 1, len(targets)):
                     pair_counts[(targets[i], targets[j])] += 1
@@ -470,9 +507,13 @@ class OntBridgingEngine:
             if (t1, t2) in checked_pairs or (t2, t1) in checked_pairs:
                 continue
             checked_pairs.add((t1, t2))
-            spanning = self.collect_spanning_reads(paf_source=all_hits, left_port=t1, right_port=t2)
+            b1, b2 = t1.rstrip("+-"), t2.rstrip("+-")
+            pair_hits = (
+                hits_by_target.get(b1, []) if b1 == b2 else hits_by_target.get(b1, []) + hits_by_target.get(b2, [])
+            )
+            spanning = self.collect_spanning_reads(paf_source=pair_hits, left_port=t1, right_port=t2)
             if not spanning:
-                spanning = self.collect_spanning_reads(paf_source=all_hits, left_port=t2, right_port=t1)
+                spanning = self.collect_spanning_reads(paf_source=pair_hits, left_port=t2, right_port=t1)
             if len(spanning) >= self.policy.ont.min_spanning_reads.value:
                 for sr in spanning:
                     target_qnames.add(sr.qname)
@@ -671,24 +712,80 @@ class OntBridgingEngine:
             )
         ]
 
-        hits_by_read: dict[str, list[PafHit]] = defaultdict(list)
-        source_iterable: Iterable[str | PafHit]
-        if isinstance(paf_source, str | Path | TextIO):
-            source_iterable = parse_paf_hits(paf_source)
-        else:
-            source_iterable = paf_source
+        target_filter: set[str] | None = None
+        qname_filter: set[str] | None = None
+        skip_paf = False
 
-        all_hits: list[PafHit] = []
-        for item in source_iterable:
-            if isinstance(item, PafHit):
-                hit = item
-            else:
-                s = item.strip()
-                if not s or s.startswith("#"):
+        if end_states:
+            candidate_anchors: set[str] = set()
+            for er in end_states:
+                if er.resolved or er.germline_port is None:
                     continue
-                hit = PafHit.from_line(s)
-            all_hits.append(hit)
-            hits_by_read[hit.qname].append(hit)
+                if er.chrom in orphan_caps or er.germline_port.rstrip("+-") in orphan_caps:
+                    continue
+                if has_pde_forks and not er.somatic_port:
+                    continue
+                end_key = (getattr(er, "segment_id", er.chrom), er.side)
+                if end_key in resolved_end_keys or (er.chrom, er.side) in resolved_end_keys:
+                    continue
+                candidate_anchors.add(er.germline_port.rstrip("+-"))
+
+            if not candidate_anchors:
+                skip_paf = True
+            elif orphan_caps:
+                relevant_bases = candidate_anchors | set(orphan_caps.keys()) | set(unlinked_grs)
+                target_filter = {b for base in relevant_bases for b in (base, f"{base}+", f"{base}-")}
+            elif isinstance(paf_source, str | Path):
+                anchor_filter = {b for base in candidate_anchors for b in (base, f"{base}+", f"{base}-")}
+                qname_filter = {
+                    h.qname for h in parse_paf_hits(paf_source, target_names=anchor_filter, include_tags=False)
+                }
+                if not qname_filter:
+                    skip_paf = True
+
+        hits_by_read: dict[str, list[PafHit]] = defaultdict(list)
+        hits_by_target: dict[str, list[PafHit]] = defaultdict(list)
+
+        if not skip_paf:
+            if isinstance(paf_source, str | Path | io.TextIOBase):
+                source_iterable: Iterable[str | PafHit] = parse_paf_hits(
+                    paf_source,
+                    target_names=target_filter,
+                    qnames=qname_filter,
+                    include_tags=False,
+                )
+            else:
+                source_iterable = paf_source
+
+            for item in source_iterable:
+                if isinstance(item, PafHit):
+                    if target_filter is not None and item.tname not in target_filter:
+                        continue
+                    if qname_filter is not None and item.qname not in qname_filter:
+                        continue
+                    hit = item
+                else:
+                    s = item.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if target_filter is not None or qname_filter is not None:
+                        parts = s.split("\t", 6)
+                        if len(parts) < 6:
+                            raise ValueError(f"Malformed PAF line: expected >= 12 columns, got {len(parts)}")
+                        if qname_filter is not None and parts[0] not in qname_filter:
+                            continue
+                        if target_filter is not None and parts[5] not in target_filter:
+                            continue
+                    hit = PafHit.from_line(s, include_tags=False)
+                hits_by_target[hit.tname.rstrip("+-")].append(hit)
+                hits_by_read[hit.qname].append(hit)
+
+        def _pair_hits(p1: SegmentPort | str, p2: SegmentPort | str) -> list[PafHit]:
+            b1 = p1.name if isinstance(p1, SegmentPort) else str(p1).rstrip("+-")
+            b2 = p2.name if isinstance(p2, SegmentPort) else str(p2).rstrip("+-")
+            if b1 == b2:
+                return hits_by_target.get(b1, [])
+            return hits_by_target.get(b1, []) + hits_by_target.get(b2, [])
 
         active_reads: Mapping[str, str] | None = None
         if not isinstance(reads_sequences, str | Path):
@@ -696,7 +793,11 @@ class OntBridgingEngine:
 
         pair_counts: dict[tuple[str, str], int] = defaultdict(int)
         for read_hits in hits_by_read.values():
+            if len(read_hits) < 2:
+                continue
             targets = sorted({h.tname for h in read_hits})
+            if len(targets) < 2:
+                continue
             for i in range(len(targets)):
                 for j in range(i + 1, len(targets)):
                     pair_counts[(targets[i], targets[j])] += 1
@@ -775,7 +876,7 @@ class OntBridgingEngine:
                 for a_port in anchor_ports:
                     for c_port in cap_ports:
                         sp = self.collect_spanning_reads(
-                            paf_source=all_hits,
+                            paf_source=_pair_hits(a_port, c_port),
                             left_port=a_port,
                             right_port=c_port,
                             reads_sequences=active_reads,
@@ -789,15 +890,16 @@ class OntBridgingEngine:
                 left_port, right_port = best_left, best_right
             else:
                 left_port, right_port = cand_left, cand_right
+                cand_pair_hits = _pair_hits(cand_left, cand_right)
                 spanning = self.collect_spanning_reads(
-                    paf_source=all_hits,
+                    paf_source=cand_pair_hits,
                     left_port=cand_left,
                     right_port=cand_right,
                     reads_sequences=active_reads,
                 )
                 if not spanning:
                     spanning = self.collect_spanning_reads(
-                        paf_source=all_hits,
+                        paf_source=cand_pair_hits,
                         left_port=cand_right,
                         right_port=cand_left,
                         reads_sequences=active_reads,
@@ -826,7 +928,7 @@ class OntBridgingEngine:
                     side=side,
                     left_port=left_port,
                     right_port=right_port,
-                    paf_source=all_hits,
+                    paf_source=_pair_hits(left_port, right_port),
                     spanning_reads=spanning,
                     reads_sequences=reads_sequences,
                     core_coverage_bp_median=matched_end.core_coverage_bp_median if matched_end else None,
@@ -901,7 +1003,7 @@ class OntBridgingEngine:
                 for mid_strand in (Strand.FORWARD, Strand.REVERSE):
                     mid_entry = SegmentPort(mid_id, mid_strand)
                     sp1 = self.collect_spanning_reads(
-                        paf_source=all_hits,
+                        paf_source=_pair_hits(anchor_port, mid_entry),
                         left_port=anchor_port,
                         right_port=mid_entry,
                         reads_sequences=active_reads,
@@ -923,7 +1025,7 @@ class OntBridgingEngine:
                 best_hop2: tuple[SegmentPort, list[SpanningRead]] | None = None
                 for c_port in cap_ports:
                     sp2 = self.collect_spanning_reads(
-                        paf_source=all_hits,
+                        paf_source=_pair_hits(mid_exit, c_port),
                         left_port=mid_exit,
                         right_port=c_port,
                         reads_sequences=active_reads,
@@ -942,7 +1044,7 @@ class OntBridgingEngine:
                     side=er.side,
                     left_port=anchor_port,
                     right_port=mid_entry,
-                    paf_source=all_hits,
+                    paf_source=_pair_hits(anchor_port, mid_entry),
                     gap_index=1,
                     spanning_reads=sp1,
                     reads_sequences=reads_sequences,
@@ -958,7 +1060,7 @@ class OntBridgingEngine:
                     side=er.side,
                     left_port=mid_exit,
                     right_port=c_port,
-                    paf_source=all_hits,
+                    paf_source=_pair_hits(mid_exit, c_port),
                     gap_index=2,
                     spanning_reads=sp2,
                     reads_sequences=reads_sequences,
@@ -1276,22 +1378,29 @@ class OntBridgingEngine:
 
         # Memory-efficient collection: only retain hits matching target ports
         hits_by_read: dict[str, list[PafHit]] = defaultdict(list)
-        source_iterable: Iterable[str | PafHit]
-        if isinstance(paf_source, str | Path | TextIO):
-            source_iterable = parse_paf_hits(paf_source)
+        if isinstance(paf_source, str | Path | io.TextIOBase):
+            source_iterable: Iterable[str | PafHit] = parse_paf_hits(
+                paf_source, target_names=target_names, include_tags=False
+            )
         else:
             source_iterable = paf_source
 
         for item in source_iterable:
             if isinstance(item, PafHit):
+                if item.tname not in target_names:
+                    continue
                 hit = item
             else:
                 s = item.strip()
                 if not s or s.startswith("#"):
                     continue
-                hit = PafHit.from_line(s)
-            if hit.tname in target_names:
-                hits_by_read[hit.qname].append(hit)
+                parts = s.split("\t", 6)
+                if len(parts) < 6:
+                    raise ValueError(f"Malformed PAF line: expected >= 12 columns, got {len(parts)}")
+                if parts[5] not in target_names:
+                    continue
+                hit = PafHit.from_line(s, include_tags=False)
+            hits_by_read[hit.qname].append(hit)
 
         spanning_reads: list[SpanningRead] = []
 
@@ -1719,7 +1828,7 @@ class OntBridgingEngine:
         stem_port: SegmentPort,
         germline_port: SegmentPort,
         somatic_port: SegmentPort,
-        paf_path: str | Path,
+        paf_path: str | Path | Iterable[PafHit],
         reads_fasta: dict[str, str] | Path | str | None = None,
         *,
         core_coverage_bp_median: float | None = None,
