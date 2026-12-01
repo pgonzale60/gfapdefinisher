@@ -37,6 +37,7 @@ from gfapdefinisher.resolver import (
     PafHit,
     SpanningRead,
     _port_boundary_slack,
+    parse_paf_hits,
     reverse_complement,
     tip_satellite_kmer,
 )
@@ -493,11 +494,14 @@ def build_end_catalog(
     agp_records: Iterable[Any],
     orphan_caps: Mapping[str, tuple[str, str]],
     core_coverage: float,
-    paf_hits: Sequence[PafHit] | None = None,
+    paf_hits: Iterable[PafHit] | None = None,
     policy: Policy = DEFAULT_POLICY,
     end_evidence: PhasedEndEvidence | None = None,
     raw_graph: BidirectedGraph | None = None,
-    raw_paf_hits: Sequence[PafHit] | None = None,
+    raw_paf_hits: Iterable[PafHit] | None = None,
+    *,
+    paf_path: Path | str | None = None,
+    raw_paf_path: Path | str | None = None,
 ) -> tuple[list[EndCatalogEntry], list[AmbiguityGroup]]:
     """Assess every end of the nominated chromosome objects.
 
@@ -546,7 +550,11 @@ def build_end_catalog(
 
     certain_units = {p[:-1] for e in entries for p in e.certain_ports}
     pool = {name: tel for name, (tel, _) in orphan_caps.items() if name not in certain_units}
+    open_entries = [e for e in entries if e.horizon_reason is not None]
     window = policy.ont.min_anchor_bp.value * 2
+    if paf_hits is None and paf_path is not None and open_entries:
+        primary_targets = {e.horizon_port[:-1] for e in open_entries} | set(pool.keys())
+        paf_hits = parse_paf_hits(paf_path, target_names=primary_targets, include_tags=False)
     hits_by_target: dict[str, list[PafHit]] = {}
     hits_by_read: dict[str, list[PafHit]] = {}
     for hit in paf_hits or ():
@@ -570,6 +578,16 @@ def build_end_catalog(
                 continue
             placements_by_record.setdefault(pl.record, []).append(pl)
             records_by_cluster.setdefault(pl.cluster_id, set()).add(pl.record)
+    if (
+        raw_paf_hits is None
+        and raw_paf_path is not None
+        and raw_graph is not None
+        and end_evidence is not None
+        and open_entries
+    ):
+        raw_targets = {pl.record for pls in raw_by_cluster.values() for pl in pls}
+        if raw_targets:
+            raw_paf_hits = parse_paf_hits(raw_paf_path, target_names=raw_targets, include_tags=False)
     raw_hits_by_target: dict[str, list[PafHit]] = {}
     for hit in raw_paf_hits or ():
         raw_hits_by_target.setdefault(hit.tname, []).append(hit)

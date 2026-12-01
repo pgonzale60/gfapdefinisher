@@ -825,3 +825,36 @@ def test_load_end_evidence_checks_the_raw_digest_when_a_raw_gfa_is_given(tmp_pat
     ev_path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="Raw GFA SHA-256 mismatch"):
         load_end_evidence(ev_path, primary_gfa=primary, raw_gfa=raw)
+
+
+def test_build_end_catalog_streams_paf_path_equivalently(tmp_path: Path):
+    """Streaming paf_path in build_end_catalog matches materialized paf_hits while ignoring noise."""
+    graph = BidirectedGraph()
+    for name, length, depth in [("coreA", 20000, 60.0), ("capX", 3000, 60.0)]:
+        graph.add_segment(name, length, sequence="A" * length, depth=depth)
+    ledger = {
+        "coreA-": SimpleNamespace(has_terminal_telomere=True, rdna_hit_count=0),
+        "coreA+": SimpleNamespace(has_terminal_telomere=False, rdna_hit_count=0),
+        "capX+": SimpleNamespace(has_terminal_telomere=True, rdna_hit_count=0),
+        "capX-": SimpleNamespace(has_terminal_telomere=False, rdna_hit_count=0),
+    }
+    agp = [AgpRecord("SUPER_1", 1, 20000, 1, "W", "coreA", 1, 20000, "+")]
+    orphan_caps = {"capX": ("capX+", "capX-")}
+    hits = _spanning_reads("span_1", "coreA", "capX", 20000, 3000)
+
+    paf_lines = [
+        f"bg_{i}\t10000\t0\t5000\t+\tunrelated_{i % 20}\t50000\t0\t5000\t5000\t5000\t60\ttp:A:P" for i in range(200)
+    ] + [
+        f"{h.qname}\t{h.qlen}\t{h.qstart}\t{h.qend}\t{h.strand}\t{h.tname}\t"
+        f"{h.tlen}\t{h.tstart}\t{h.tend}\t{h.nmatch}\t{h.alen}\t{h.mapq}\ttp:A:P"
+        for h in hits
+    ]
+    paf_path = tmp_path / "ont.paf"
+    paf_path.write_text("\n".join(paf_lines) + "\n")
+
+    entries_mem, groups_mem = build_end_catalog(graph, ledger, agp, orphan_caps, core_coverage=60.0, paf_hits=hits)
+    entries_stream, groups_stream = build_end_catalog(
+        graph, ledger, agp, orphan_caps, core_coverage=60.0, paf_path=paf_path
+    )
+    assert entries_stream == entries_mem
+    assert groups_stream == groups_mem
