@@ -126,7 +126,10 @@ def curate(
 
     required: dict[str, set[str]] = defaultdict(set)
     for chrom in chromosomes:
-        ends = (chrom["cap_5p"], chrom["cap_3p"])
+        # Each side's cap is optional, so a scaffold that reaches one telomere can still be replayed.
+        ends = [chrom[key] for key in ("cap_5p", "cap_3p") if chrom.get(key)]
+        if not ends:
+            raise ValueError(f"{chrom['name']}: assign at least one telomere cap")
         if any(cap["source"] not in _GRAPH_SOURCES for cap in ends):
             raise ValueError("Assigned telomere caps must come from a graph")
         for item in (*chrom["parts"], *ends):
@@ -153,20 +156,19 @@ def curate(
         if len(_GAP.findall(sequence)) != chrom["gap_count"]:
             raise ValueError(f"{name}: unexpected number of remaining gaps")
         sequence = _GAP.sub("N" * gap_bp, sequence)
-        cap_5p = _oriented(sources[chrom["cap_5p"]["source"]], chrom["cap_5p"])
-        cap_3p = _oriented(sources[chrom["cap_3p"]["source"]], chrom["cap_3p"])
-        if (
-            min(len(sequence), len(cap_5p), len(cap_3p)) < cap_bp
-            or sequence[:cap_bp] != cap_5p[:cap_bp]
-            or sequence[-cap_bp:] != cap_3p[-cap_bp:]
-        ):
-            raise ValueError(f"{name}: sequence ends do not match the assigned caps")
         telomere = DEFAULT_POLICY.telomere
-        if not (
-            scan_terminal_tract(sequence, telomere.motif_reverse.value).is_terminal_cap
-            and scan_terminal_tract(sequence, telomere.motif_forward.value, is_suffix=True).is_terminal_cap
+        for side, motif, suffix in (
+            ("5p", telomere.motif_reverse.value, False),
+            ("3p", telomere.motif_forward.value, True),
         ):
-            raise ValueError(f"{name}: assigned caps lack terminal telomere tracts")
+            if not chrom.get(f"cap_{side}"):
+                continue
+            cap = _oriented(sources[chrom[f"cap_{side}"]["source"]], chrom[f"cap_{side}"])
+            end = slice(-cap_bp, None) if suffix else slice(0, cap_bp)
+            if min(len(sequence), len(cap)) < cap_bp or sequence[end] != cap[end]:
+                raise ValueError(f"{name}: sequence ends do not match the assigned caps")
+            if not scan_terminal_tract(sequence, motif, is_suffix=suffix).is_terminal_cap:
+                raise ValueError(f"{name}: assigned caps lack terminal telomere tracts")
         result[name] = sequence
 
     output.parent.mkdir(parents=True, exist_ok=True)

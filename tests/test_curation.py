@@ -70,6 +70,46 @@ def test_curation_checks_read_anchors_and_keeps_a_port_gap(tmp_path: Path):
     assert curate(path, sources, output) == digest
 
 
+def test_curation_replays_a_chromosome_with_one_assigned_cap(tmp_path: Path):
+    capped, open_end = "GCCTAA" * 32 + "AACG", "ACGTTGCA" * 8
+    graph = tmp_path / "source.gfa"
+    graph.write_text(f"S\tcapped\t{capped}\nS\topen\t{open_end}\n")
+    path = tmp_path / "recipe.json"
+    cap = {"source": "primary", "record": "capped"}
+    chromosome = {
+        "name": "one_cap",
+        "gap_count": 1,
+        "cap_5p": cap,
+        "parts": [cap, {"gap": "satellite_port"}, {"source": "primary", "record": "open"}],
+    }
+
+    def write(**changes: object) -> None:
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "gap_bp": 10,
+                    "bridge_anchor_bp": 4,
+                    "cap_match_bp": 20,
+                    "line_width": 60,
+                    "chromosomes": [{**chromosome, **changes}],
+                }
+            )
+        )
+
+    write()
+    output = tmp_path / "curated.fa"
+    curate(path, {"primary": graph}, output)
+    assert "".join(output.read_text().splitlines()[1:]) == capped + "N" * 10 + open_end
+
+    write(cap_5p=None)
+    with pytest.raises(ValueError, match="assign at least one telomere cap"):
+        curate(path, {"primary": graph}, tmp_path / "none.fa")
+    write(cap_5p=None, cap_3p={"source": "primary", "record": "open"})
+    with pytest.raises(ValueError, match="lack terminal telomere tracts"):
+        curate(path, {"primary": graph}, tmp_path / "untelomeric.fa")
+
+
 @pytest.mark.benchmark
 def test_df5120_curation_reproduces_milestone(tmp_path: Path):
     data = ROOT / "data" / "benchmark" / "DF5120"
