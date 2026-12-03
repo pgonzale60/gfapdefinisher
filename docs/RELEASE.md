@@ -6,9 +6,9 @@
 
 | Item | Value |
 | --- | --- |
-| Source commit | `1cf79ee9c027f1f90539c0df6300029381c89001` (branch `release/packaging-pin`, built from baseline `8b444d3eac033c5eca15e5e0f51b076906443ee1`) |
-| Build recipe | `Containerfile` + `.github/workflows/container.yml` (GitHub Actions run 46370062243) |
-| Image | `ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7b59861559160d974c9df4e0d9227df6d500526fd95c47667d943beb9` (linux/amd64) |
+| Source commit | `ba14474` (`dev`, gfapdefinisher #89 merged via PR #90); runtime pins unchanged since `1cf79ee9c027f1f90539c0df6300029381c89001` |
+| Build recipe | `Containerfile` + `.github/workflows/container.yml` (GitHub Actions run 47072533329) |
+| Image | `ghcr.io/pgonzale60/gfapdefinisher@sha256:2cc7939772857e3c0fba4bcb42038714c9560ea48a7fab4e2689671787ffeda0` (linux/amd64) |
 | Base image | `python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1` |
 | Python | 3.11.18 |
 | Python dependencies | `requirements.lock` (hash-pinned, exported from `uv.lock`): networkx 3.6.1, pyfaidx 0.9.2.2, packaging 26.3 |
@@ -33,23 +33,26 @@ pushes `ghcr.io/<repo>:sha-<commit>`, records build provenance and prints the di
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work \
-    ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7b59861559160d974c9df4e0d9227df6d500526fd95c47667d943beb9 \
+    ghcr.io/pgonzale60/gfapdefinisher@sha256:2cc7939772857e3c0fba4bcb42038714c9560ea48a7fab4e2689671787ffeda0 \
     gfapdefinisher report --gfa asm.p_utg.gfa.gz --out ledger.tsv
 
-singularity exec docker://ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7b59861559160d974c9df4e0d9227df6d500526fd95c47667d943beb9 \
+singularity exec docker://ghcr.io/pgonzale60/gfapdefinisher@sha256:2cc7939772857e3c0fba4bcb42038714c9560ea48a7fab4e2689671787ffeda0 \
     gfapdefinisher --help          # apptainer exec works the same way
 ```
 
 ## Validation record
 
+Rows marked `9e5b0fd7…` validated the previous image (source `1cf79ee`), built from the same runtime pins.
+
 | Check | Result |
 | --- | --- |
-| Docker (amd64, uid 1234, read-only rootfs) | `finish --end-evidence`, `curate --recipe`, `report`, seqkit and minimap2 ran on the DF5120 benchmark files |
-| Singularity 3.11.4, Farm22, clean `PATH`, no wrapper | `gfapdefinisher`, minimap2 2.30-r1287 and seqkit v2.10.0 resolve inside the image |
-| DF5120 `test_full` (LSF 886790, fresh extraction of `df5120-validation-v1.tar`, pipeline `ddd1b3c`) | `GFAPDEFINISHER` task completed; `scripts/verify_release_example.py` passed: assembly, AGP, components, mitochondrial FASTA, applied HiFi patch and cohort summary match the frozen example |
+| Docker (amd64, uid 1234, read-only rootfs), `9e5b0fd7…` | `finish --end-evidence`, `curate --recipe`, `report`, seqkit and minimap2 ran on the DF5120 benchmark files |
+| Singularity 3.11.4, Farm22, clean `PATH`, no wrapper, `9e5b0fd7…` | `gfapdefinisher`, minimap2 2.30-r1287 and seqkit v2.10.0 resolve inside the image |
+| DF5120 `test_full`, `9e5b0fd7…` (LSF 886790, fresh extraction of `df5120-validation-v1.tar`, pipeline `ddd1b3c`) | `GFAPDEFINISHER` task completed; `scripts/verify_release_example.py` passed: assembly, AGP, components, mitochondrial FASTA, applied HiFi patch and cohort summary match the frozen example |
 | Evidence paths in that task | `inputs.json`: mode `reviewed_replay` (curate recipe replay), `native_phase_evidence: true` (`finish --end-evidence`), `raw_gfa`, `raw_ont_paf`, `ont_reads`, `hifi_reads` |
-
-| Registry pull by digest, Farm22 Singularity 3.11.4 | `singularity pull docker://ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7…` succeeded anonymously; tools resolve from a clean `PATH` |
-| DF5120 `test_full` with the module's own pinned container, no SIF override (LSF 888838, `-resume`, only `GFAPDEFINISHER` re-executed, pipeline `ddd1b3c`) | Nextflow pulled the digest from GHCR; `verify_release_example.py` passed against the frozen example |
+| Registry pull by digest, Farm22 Singularity 3.11.4, `9e5b0fd7…` | `singularity pull docker://ghcr.io/pgonzale60/gfapdefinisher@sha256:9e5b0fd7…` succeeded anonymously; tools resolve from a clean `PATH` |
+| DF5120 `test_full` with the module's own pinned container, no SIF override, `9e5b0fd7…` (LSF 888838, `-resume`, only `GFAPDEFINISHER` re-executed, pipeline `ddd1b3c`) | Nextflow pulled the digest from GHCR; `verify_release_example.py` passed against the frozen example |
+| DF5120 `test_full`, `2cc79397…` pulled by the module pin (LSF 501164, `-resume`, pipeline `ca34200`) | `GFAPDEFINISHER` completed in mode `reviewed_replay` with `native_phase_evidence: true`; `verify_release_example.py` verified 37 frozen files and passed: assembly, mitochondrial FASTA, applied HiFi patches and cohort summary match the frozen example |
+| DF5120 `--auto_approve`, `2cc79397…` (LSF 498879, pipeline `143290c`), compared with the reviewed example | 9/12 chromosome ends match the reviewed assembly (8 graph closures, 1 rDNA cassette); 3 are telomere-walker fills with a typed tandem-repeat gap; 12/12 ends carry a canonical telomere tract |
 
 Not verified: Apptainer (not installed on the test hosts).
