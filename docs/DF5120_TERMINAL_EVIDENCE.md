@@ -37,6 +37,8 @@ Use the existing chromosome assembly to orient and place graph paths. A recipe m
 
 When the repeat and available ports support a unique placement, record the distal cap across an unknown join if sequence spanning the connection is unavailable. The DF5120 III 5′ placement remains based on curated port inference. Keep the available rDNA copies in a consistent transcriptional orientation between the assigned flanks and retain 200 N markers at uncertain joins. The milestone replays these reviewed decisions. Discovery and adjudication of every port in another isolate are separate from replay.
 
+Each recipe chromosome declares at least one of `cap_5p` and `cap_3p`. `curate` checks a declared cap against the sequence end and requires a terminal telomere tract on that side. An undeclared side stays open, so a path that reaches only one telomere can still supply that end.
+
 ## Historical evidence and compilation
 
 Earlier curation identified a distal telomere for all 12 chromosome ends when the evidence from the different runs is considered together. IV 3′ and V 3′ have ONT evidence for placing their distal caps across variable satellite sequence. III 5′ and the chromosome II rDNA end rely on scaffold placement across repeats. The historical FASTAs checked in this audit each contain a subset of those placements.
