@@ -68,13 +68,27 @@ def _assemble_path(parts: list[dict[str, Any]], sources: dict[str, dict[str, str
         seq, start, end = oriented[index]
         source = part.get("source")
         if source in _READ_SOURCES:
-            if not 0 < index < len(parts) - 1 or not anchor_bp <= start < end <= len(seq) - anchor_bp:
-                raise ValueError(f"{part['record']}: read bridge lacks two flanks")
-            left = pieces[index - 1][-anchor_bp:]
-            right = pieces[index + 1][:anchor_bp]
-            if left != seq[start - anchor_bp : start] or right != seq[end : end + anchor_bp]:
-                raise ValueError(f"{part['record']}: read bridge does not match both splice anchors")
-            if set(left + pieces[index] + right) - set("ACGT"):
+            has_left, has_right = index > 0, index < len(parts) - 1
+            if (
+                not (has_left or has_right)
+                or (has_left and start < anchor_bp)
+                or (has_right and end > len(seq) - anchor_bp)
+            ):
+                raise ValueError(f"{part['record']}: read part lacks its flank")
+            terminal = not (has_left and has_right)
+            flanks = ""
+            # A terminal read supplies a chromosome end, so only its one inward flank is checked.
+            if has_left and not (terminal and "gap" in parts[index - 1]):
+                left = pieces[index - 1][-anchor_bp:]
+                if left != seq[start - anchor_bp : start]:
+                    raise ValueError(f"{part['record']}: read bridge does not match both splice anchors")
+                flanks += left
+            if has_right and not (terminal and "gap" in parts[index + 1]):
+                right = pieces[index + 1][:anchor_bp]
+                if right != seq[end : end + anchor_bp]:
+                    raise ValueError(f"{part['record']}: read bridge does not match both splice anchors")
+                flanks += right
+            if set(flanks + pieces[index]) - set("ACGT"):
                 raise ValueError(f"{part['record']}: read bridge or its anchors contain ambiguous bases")
         elif (
             index
@@ -130,8 +144,8 @@ def curate(
         ends = [chrom[key] for key in ("cap_5p", "cap_3p") if chrom.get(key)]
         if not ends:
             raise ValueError(f"{chrom['name']}: assign at least one telomere cap")
-        if any(cap["source"] not in _GRAPH_SOURCES for cap in ends):
-            raise ValueError("Assigned telomere caps must come from a graph")
+        if any(cap["source"] not in _GRAPH_SOURCES | _READ_SOURCES for cap in ends):
+            raise ValueError("Assigned telomere caps must come from a graph or reads")
         for item in (*chrom["parts"], *ends):
             if "gap" not in item:
                 required[item["source"]].add(item["record"])
@@ -161,13 +175,19 @@ def curate(
             ("5p", telomere.motif_reverse.value, False),
             ("3p", telomere.motif_forward.value, True),
         ):
-            if not chrom.get(f"cap_{side}"):
+            spec = chrom.get(f"cap_{side}")
+            if not spec:
                 continue
-            cap = _oriented(sources[chrom[f"cap_{side}"]["source"]], chrom[f"cap_{side}"])
-            end = slice(-cap_bp, None) if suffix else slice(0, cap_bp)
-            if min(len(sequence), len(cap)) < cap_bp or sequence[end] != cap[end]:
+            cap_sequence = _oriented(sources[spec["source"]], spec)
+            cap_start, cap_end = _bounds(spec, len(cap_sequence))
+            cap = cap_sequence[cap_start:cap_end]
+            match_bp = spec.get("match_bp", cap_bp)
+            end = slice(-match_bp, None) if suffix else slice(0, match_bp)
+            if min(len(sequence), len(cap)) < match_bp or sequence[end] != cap[end]:
                 raise ValueError(f"{name}: sequence ends do not match the assigned caps")
-            if not scan_terminal_tract(sequence, motif, is_suffix=suffix).is_terminal_cap:
+            # A reviewed end may carry fewer repeats than the default scan accepts.
+            minimum = spec.get("min_repeat_count", telomere.min_terminal_repeat_count.value)
+            if not scan_terminal_tract(sequence, motif, is_suffix=suffix, min_repeat_count=minimum).is_terminal_cap:
                 raise ValueError(f"{name}: assigned caps lack terminal telomere tracts")
         result[name] = sequence
 
