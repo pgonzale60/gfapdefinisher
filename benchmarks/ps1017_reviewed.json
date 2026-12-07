@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "gap_bp": 200,
+  "bridge_anchor_bp": 39,
+  "cap_match_bp": 2000,
+  "line_width": 80,
+  "note": "PS1017 reviewed audit recipe replaying PS1017.review.fa (69,976,127 bp). Parts are frozen nxOscDolc1.1 reference slices, primary unitig slices, and HiFi/ONT read slices spliced at exact 39 bp anchors. Seven ends are capped (I 5'/3', II 3', III 3', IV 5'/3', V 5'). II 5', III 5', V 3', X 5' and X 3' stay open. The 200 N gap on X stays. No sequence is synthetic.",
+  "expected_sha256": "230e0c17057cffa682e6b3b1f369ea8144bd137458a771f2b30738102be52aa3",
+  "chromosomes": [
+    {
+      "name": "I",
+      "cap_5p": {"source": "hifi", "record": "m64016_201225_182119/44040521/ccs", "start": 0, "end": 8301},
+      "cap_3p": {"source": "hifi", "record": "m64016_201225_182119/56754640/ccs", "start": 39, "end": 10891},
+      "gap_count": 0,
+      "parts": [
+        {"source": "hifi", "record": "m64016_201225_182119/44040521/ccs", "start": 0, "end": 8301},
+        {"source": "primary", "record": "utg000233l", "start": 8357, "end": 14486},
+        {"source": "reference", "record": "I", "start": 39, "end": 1930383, "overlap_bp": 39},
+        {"source": "hifi", "record": "m64016_201225_182119/101843696/ccs", "start": 412, "end": 463},
+        {"source": "reference", "record": "I", "start": 1930583, "end": 11571861},
+        {"source": "primary", "record": "utg000049l", "strand": "-", "start": 438290, "end": 466243, "overlap_bp": 39},
+        {"source": "hifi", "record": "m64016_201225_182119/56754640/ccs", "start": 39, "end": 10891}
+      ]
+    },
+    {
+      "name": "II",
+      "cap_3p": {"source": "hifi", "record": "m64016_201225_182119/149947805/ccs", "start": 8251, "end": 12268},
+      "gap_count": 0,
+      "parts": [
+        {"source": "reference", "record": "II", "start": 0, "end": 10664372},
+        {"source": "hifi", "record": "m64016_201225_182119/149947805/ccs", "start": 8251, "end": 12268}
+      ]
+    },
+    {
+      "name": "III",
+      "cap_3p": {"source": "hifi", "record": "m64016_201225_182119/129697140/ccs", "start": 4118, "end": 13986},
+      "gap_count": 0,
+      "parts": [
+        {"source": "primary", "record": "utg000123l", "start": 0, "end": 14173},
+        {"source": "reference", "record": "III", "start": 39, "end": 4641925, "overlap_bp": 39},
+        {"source": "ont", "record": "04f16059-21c5-4fc8-a75e-5ea726a5d6c0", "strand": "-", "start": 44380, "end": 48900},
+        {"source": "reference", "record": "III", "start": 4642135, "end": 10992003},
+        {"source": "hifi", "record": "m64016_201225_182119/129697140/ccs", "start": 4118, "end": 13986}
+      ]
+    },
+    {
+      "name": "IV",
+      "cap_5p": {"source": "hifi", "record": "m64016_201225_182119/64292088/ccs", "start": 0, "end": 4428},
+      "cap_3p": {"source": "hifi", "record": "m64016_201225_182119/173409467/ccs", "strand": "-", "start": 9785, "end": 17729},
+      "gap_count": 0,
+      "parts": [
+        {"source": "hifi", "record": "m64016_201225_182119/64292088/ccs", "start": 0, "end": 4428},
+        {"source": "reference", "record": "IV", "start": 2979, "end": 12459868},
+        {"source": "hifi", "record": "m64016_201225_182119/173409467/ccs", "strand": "-", "start": 9785, "end": 17729}
+      ]
+    },
+    {
+      "name": "V",
+      "cap_5p": {"source": "hifi", "record": "m64016_201225_182119/49480991/ccs", "strand": "-", "start": 0, "end": 11095},
+      "gap_count": 0,
+      "parts": [
+        {"source": "hifi", "record": "m64016_201225_182119/49480991/ccs", "strand": "-", "start": 0, "end": 11095},
+        {"source": "primary", "record": "utg000042l", "strand": "-", "start": 11134, "end": 213269},
+        {"source": "reference", "record": "V", "start": 39, "end": 11207553, "overlap_bp": 39},
+        {"source": "hifi", "record": "m64016_201225_182119/34538458/ccs", "strand": "-", "start": 5763, "end": 12640}
+      ]
+    },
+    {
+      "name": "X",
+      "open_ends": true,
+      "gap_count": 1,
+      "parts": [
+        {"source": "primary", "record": "utg000114l", "start": 0, "end": 844},
+        {"source": "reference", "record": "X", "start": 48, "end": 12760602, "overlap_bp": 39},
+        {"source": "primary", "record": "utg000066l", "start": 168173, "end": 171597, "overlap_bp": 39},
+        {"source": "hifi", "record": "m64016_201225_182119/30802870/ccs", "start": 3881, "end": 4692}
+      ]
+    }
+  ]
+}

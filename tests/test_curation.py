@@ -105,6 +105,11 @@ def test_curation_replays_a_chromosome_with_one_assigned_cap(tmp_path: Path):
     write(cap_5p=None)
     with pytest.raises(ValueError, match="assign at least one telomere cap"):
         curate(path, {"primary": graph}, tmp_path / "none.fa")
+    write(cap_5p=None, open_ends=True)
+    curate(path, {"primary": graph}, tmp_path / "open.fa")
+    write(open_ends=True)
+    with pytest.raises(ValueError, match="open_ends conflicts"):
+        curate(path, {"primary": graph}, tmp_path / "conflict.fa")
     write(cap_5p=None, cap_3p={"source": "primary", "record": "open"})
     with pytest.raises(ValueError, match="lack terminal telomere tracts"):
         curate(path, {"primary": graph}, tmp_path / "untelomeric.fa")
