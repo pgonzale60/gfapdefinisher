@@ -142,8 +142,11 @@ def curate(
     for chrom in chromosomes:
         # Each side's cap is optional, so a scaffold that reaches one telomere can still be replayed.
         ends = [chrom[key] for key in ("cap_5p", "cap_3p") if chrom.get(key)]
-        if not ends:
+        # A chromosome with both ends unresolved must say so ("open_ends") rather than omit the caps by accident.
+        if not ends and not chrom.get("open_ends"):
             raise ValueError(f"{chrom['name']}: assign at least one telomere cap")
+        if ends and chrom.get("open_ends"):
+            raise ValueError(f"{chrom['name']}: open_ends conflicts with an assigned cap")
         if any(cap["source"] not in _GRAPH_SOURCES | _READ_SOURCES for cap in ends):
             raise ValueError("Assigned telomere caps must come from a graph or reads")
         for item in (*chrom["parts"], *ends):
