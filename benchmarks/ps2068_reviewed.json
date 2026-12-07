@@ -5,7 +5,7 @@
   "cap_match_bp": 2000,
   "line_width": 80,
   "note": "PS2068 reviewed recipe replaying PS2068.graph_read_refined.draft (65,854,104 bp). Parts are frozen nxOscOnir1.2 reference slices, HiFi read terminal extensions that splice at exact 200 bp reference anchors, and the oriented rDNA array. Eleven ends are assigned; III 5' stays open. UNRESOLVED: the III/IV terminal rearrangement (competing III 3' placements and a III 5' block shared with IV 3') is not decided here.",
-  "expected_sha256": "__SHA__",
+  "expected_sha256": "b767e19225a240c91102c4fb6c7f4e75837a306004859ada6447ab2ccd0a7f3a",
   "chromosomes": [
     {
       "name": "I",

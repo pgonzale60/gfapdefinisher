@@ -89,3 +89,20 @@ III 5′ is the best end for the somatic family `C000009`, with 157 end-specific
 II 5′ has **11 shared rDNA candidates**. Five singleton families match the array only in reverse orientation and retain the lower-confidence flag (`C000016`, `C000018`, `C000027`, `C000028`, and `C000033`). The reverse-only group may reflect a separate PDE-associated context at the rDNA end. The PDE interpretation remains a hypothesis until a locus-specific cleavage junction distinguishes an elimination cap from an alternative rDNA repeat placement.
 
 The [45-family assignment table](PS2068_FAMILY_ASSIGNMENTS.tsv) includes the accepted placement and rankings with unresolved tissue or incompatible orientation. The full Farm22 output, including `family_end_rankings.tsv`, `family_assignments_by_end.tsv`, `family_curation_decisions.json`, the boundary translations and the alignment files, is in the `family_assignments.cmehfw/` subdirectory of the refinement run. The source FASTA matches its recorded checksum.
+
+## Replay
+
+The [reviewed recipe](../benchmarks/ps2068_reviewed.json) replays the draft with `curate`. It uses the frozen reference chromosomes, the HiFi reads behind each terminal extension and a 200 bp exact anchor at every splice. It assigns 11 end caps and leaves III 5′ open. X 5′ carries `min_repeat_count: 14` for its reviewed 14-repeat tract. The 39 II rDNA fragments keep their order, with 20 reverse complemented, and the cap read joins them through a 200 N gap. The recipe adds no gap closures, so the 43 gaps of 200 Ns remain. Its `note` fields flag the unresolved III/IV terminal rearrangement.
+
+```bash
+gfapdefinisher curate \
+  --recipe benchmarks/ps2068_reviewed.json \
+  --reference nxOscOnir1.2.primary.fa.gz \
+  --hifi-reads nxOscOnir1.broad_telomeric_reads.fasta.gz \
+  --gfa asm.p_utg.gfa.gz \
+  --out PS2068.curated.fa
+```
+
+`--hifi-reads` is the Farm22 `telomeric_read_fishing/nxOscOnir1.broad_telomeric_reads.fasta.gz`. The recipe uses no GFA record, but `--gfa` is a required argument.
+
+The replayed FASTA has SHA-256 `b767e19225a240c91102c4fb6c7f4e75837a306004859ada6447ab2ccd0a7f3a`. It is byte-identical to the reviewed draft's uncompressed `PS2068.graph_read_refined.draft.fa`, so every record matches. The recorded `.fa.gz` checksum covers the BGZF-compressed file and cannot be compared with it. Record lengths, in bp, are I 9,767,881; II 10,454,082; III 10,634,118; IV 13,363,523; V 9,860,078; X 11,774,422; total 65,854,104.
