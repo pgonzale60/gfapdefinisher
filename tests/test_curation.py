@@ -145,3 +145,48 @@ def test_df5120_curation_reproduces_milestone(tmp_path: Path):
         apply.extend((flag, str(files[flag])))
     assert main(apply) == 0
     assert hashlib.sha256(output.read_bytes()).hexdigest() == json.loads(RECIPE.read_text())["expected_sha256"]
+
+
+def test_curation_extends_a_chromosome_end_with_a_read_cap(tmp_path: Path):
+    core = "GTCAGTCAGGTTCCAA"
+    cap = "GCCTAA" * 3 + "AC"
+    graph = tmp_path / "source.gfa"
+    graph.write_text(f"S\tcore\t{core}\n")
+    reads = tmp_path / "reads.fa"
+    reads.write_text(f">tip\n{cap}{core[:8]}TTT\n")
+    path = tmp_path / "recipe.json"
+    tip = {"source": "hifi", "record": "tip", "start": 0, "end": len(cap)}
+
+    def write(**cap_changes: object) -> None:
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "gap_bp": 10,
+                    "bridge_anchor_bp": 4,
+                    "cap_match_bp": 20,
+                    "line_width": 60,
+                    "chromosomes": [
+                        {
+                            "name": "tipped",
+                            "gap_count": 0,
+                            "cap_5p": {**tip, **cap_changes},
+                            "parts": [tip, {"source": "primary", "record": "core"}],
+                        }
+                    ],
+                }
+            )
+        )
+
+    sources = {"primary": graph, "hifi": reads}
+    output = tmp_path / "curated.fa"
+    write()
+    with pytest.raises(ValueError, match="lack terminal telomere tracts"):
+        curate(path, sources, output)
+    write(min_repeat_count=3)
+    curate(path, sources, output)
+    assert "".join(output.read_text().splitlines()[1:]) == cap + core
+
+    reads.write_text(f">tip\n{cap}GTCCGTCATTT\n")
+    with pytest.raises(ValueError, match="does not match both splice anchors"):
+        curate(path, sources, tmp_path / "mismatch.fa")
