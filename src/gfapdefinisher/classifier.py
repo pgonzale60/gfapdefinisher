@@ -4,10 +4,10 @@ Implements 3-axis port classification (Provenance, Topology, TerminalFeature)
 and PDE junction motif detection for bidirected assembly graphs.
 Adheres strictly to the single source of truth in docs/biology/CLASSIFIERS.md
 and biological specifications BIO-001 through BIO-006:
-- BIO-001: Authentic telomeric cap reachability and completion.
+- BIO-001: Germline terminal completion is evidenced, not forced.
 - BIO-002: Stoichiometric depth contrast over arbitrary length cutoffs.
 - BIO-003: Graph-inferred diminution boundaries without external coordinate dependencies.
-- BIO-004: Repeat representation preservation for variable satellites and complex GRS.
+- BIO-004: Satellite arrays are reported as observed, never represented.
 - BIO-005: Lossless overlap and provenance invariance.
 - BIO-006: Generalization across nematode genomes without benchmark over-tuning.
 """
