@@ -1,6 +1,6 @@
 # gfapdefinisher design brief
 
-The prototype has a working `finish` command with per-end evidence and FASTA and AGP outputs. DF5120 is the current validation case.
+The prototype has a working `finish` command that lists per-end candidate records and writes graph-contiguous FASTA and AGP outputs. `curate` replays a reviewed recipe to build the curated assembly. DF5120 is the current validation case.
 
 ## 1. Goal
 
@@ -14,13 +14,14 @@ The current benchmark is DF5120 (`nxOscSper1`). Use it to evaluate germline end 
 
 ## 2. Principles (non-negotiable)
 
-1. **Germline end completion requires evidence of the distal telomere.** A telomere at a PDE cut can cap a somatic end while the germline tip remains missing. For DF5120 chromosome II, the core-side entry and telomere-side exit anchor the rDNA scaffold. The available reads are too short to resolve the array. Retain the assembler's rDNA copies in a consistent rDNA orientation and record uncertain joins as AGP gaps. The resulting scaffold represents the array between its flanks. Internal copy order, presence, copy count, and unknown gap lengths remain uncertain.
+1. **Germline end completion requires evidence of the distal telomere, and `finish` never decides it.** A telomere at a PDE cut can cap a somatic end while the germline tip remains missing. `finish` leaves every end as found and lists, per end, the terminal record and each candidate record with its evidence (see *Candidate end records*). No end is called capped, complete or resolved by exclusion, sort order, k-mer family identity or a heuristic pick. A reviewer chooses caps and records them in a recipe that `curate` replays. For DF5120 chromosome II, the available reads are too short to resolve the rDNA array: `finish` retains the assembler's rDNA copies in a consistent rDNA orientation and records uncertain joins as AGP gaps. Internal copy order, presence, copy count, and unknown gap lengths remain uncertain.
 2. **No arbitrary thresholds.** Fork classification must come from sequence composition (genuine terminal telomere vs internal telomeric repeats vs other), depth contrast and topology, not from lengths such as "stub < 10 kb". Any parameter that remains must be named, justified and read from one policy file.
 3. **PDE breakpoints are inferred from the graph.** There is no external breakpoint BED. The fork is the evidence.
 4. **No full read-set alignment is precomputed in production.** Round 1 inspects the graph, then extracts only relevant reads (hifiasm `A` lines, flank baiting) for targeted mapping. For prototype speed, fished alignments are precomputed (see section 5).
-5. **Variable-size satellite gaps keep representation.** DF5120 chr IV and V 3' gaps are true variable-length tandem repeats (reads disagree on size). Do not emit a single N gap that erases the repeat. Emit enough repeat sequence for TRF to call a tandem repeat, and record the gap/variability in the AGP and audit.
-6. **Lossless graph.** Preserve GFA overlap CIGARs, `rd:i:` and `A` lines. Do not convert to a blunt variation graph (odgi/vg).
-7. **Phased subgenome paths are the ideal outcrosser output**, feasibility unknown. Design data structures so a walk can carry haplotype/subgenome labels; do not promise it yet.
+5. **Variable-size satellite gaps are declared, never filled by `finish`.** DF5120 chr IV and V 3' gaps are true variable-length tandem repeats (reads disagree on size). `finish` declares an N gap sized to the median of the spanning reads and records their count, length distribution and read IDs in `resolutions.tsv` and the AGP. A reviewed recipe can carry one continuous supported read sequence across the gap through `curate`, so the repeat is represented without `finish` copying read sequence or building a consensus.
+6. **The output holds only sequence copied from a named input record.** `finish` writes graph-contiguous unitig sequence and declared N gaps. It writes no motif repetition, consensus, templated rDNA or tract stitched from several records. A join whose dovetail overlap lies inside a telomeric tract is not made, because it would fuse one tract from two records.
+7. **Lossless graph.** Preserve GFA overlap CIGARs, `rd:i:` and `A` lines. Do not convert to a blunt variation graph (odgi/vg).
+8. **Phased subgenome paths are the ideal outcrosser output**, feasibility unknown. Design data structures so a walk can carry haplotype/subgenome labels; do not promise it yet.
 
 ## 3. Architecture
 
@@ -28,7 +29,7 @@ The current benchmark is DF5120 (`nxOscSper1`). Use it to evaluate germline end 
 - **Provenance store**: `A` lines streamed into an indexed on-disk table (SQLite/DuckDB), not Python heap. Query by segment, read id, haplotype tag.
 - **Annotation layer**: pre-computed tables projected onto nodes (telomere tracts, rDNA, USCOs, contaminant class). Annotations are inputs, never computed inside the tool.
 - **Classifiers**: fork/terminus classification; haplotype/bubble classification.
-- **Walker + bridge engine**: path solving, targeted read fishing, abPOA consensus or audited repeat-preserving gap.
+- **Walker + bridge engine**: path solving, targeted read fishing and spanning-read N gaps. No consensus sequence is built.
 - **Emit**: FASTA + AGP v2.1 + audit (junction table, gap table, per-end evidence).
 
 Optional compiled core (Rust/PyO3) was suggested by the "GFA String Graph Tool Evaluation" doc for scale. Not needed for DF5120 (~45 Mb); revisit only if larger genomes demand it.
@@ -42,13 +43,14 @@ Locations: `PDE_origin/scripts/assembly/hifiasm_t2t/`, `PDE_origin/scripts/analy
 - `A`-line / `rd:i` parsing and the depth-peak calibration for `asm.log` (hom/het peak quirk when `peak_het` is -1) in `usco_haplotype_toolkit.py`.
 - Bidirected reachability with homologous-pair exclusion (bubble classes) from the USCO toolkit.
 - Inverted telomere palindrome detection (`telomere.py`), as an artifact check.
-- abPOA gap consensus and flank trimming (`gap_resolver.py`); AGP block accumulator and `strip_terminal_gaps` (`pde_generate_agp.py` in nf-core-pdefinisher).
+- AGP block accumulator and `strip_terminal_gaps` (`pde_generate_agp.py` in nf-core-pdefinisher).
 - Terminus resolution hierarchy and the rDNA cassette concept from nf-core-pdefinisher, as the statement of intent for end resolution.
 
 **Do not carry over:**
 - `net_ext < 10000` somatic-stub rule and the hand-weighted candidate score (`extender.py`).
 - GC window host filter (`contamination.py`); replaced by Tiara calls.
 - Hardcoded DF5120 recipes and the embedded patch sequence (`recipes.py`).
+- abPOA gap consensus (`gap_resolver.py`): `finish` builds no consensus sequence.
 - Fixed 2 kb terminal window and fixed 6-hop BFS limit; fixed minor-allele ratio 0.35.
 - Any logic that treats an rDNA end as a legitimate terminus.
 
@@ -88,7 +90,7 @@ Known gaps: no `r_utg` USCO table; tidk run was TTAGGC only; Tiara short-unitig 
 
 ## 6. Validation (not tuning targets)
 
-On the DF5120 baseline at `796d9f1`, `finish` used the `p_utg` graph, Tiara, Barrnap, and the staged ONT PAF and spanning reads. The six chromosome sequences carry telomeric tracts at both ends. The per-end evidence still has several open points.
+The baseline below predates #98: `finish` then placed satellite and rDNA caps by k-mer and orientation heuristics and read patches by spanning reads. It now lists candidates and calls no end capped, complete or resolved. On the DF5120 baseline at `796d9f1`, `finish` used the `p_utg` graph, Tiara, Barrnap, and the staged ONT PAF and spanning reads. The six chromosome sequences carry telomeric tracts at both ends. The per-end evidence still has several open points.
 
 - **IV 3′ and V 5′ in output coordinates.** The end ledger calls both core-unitig caps complete. Both ends have candidate germline continuations in the raw unitig graph (`r_utg`). Check the core-to-germline paths and the connections to distal telomeric sequence with ONT evidence. The output recovers only 0.2% and 15.2% of the corresponding curated terminal GRS loci, respectively.
 - **II 5′.** Retain the oriented rDNA scaffold and its nine unknown-length AGP gaps. The run chooses the distal cap heuristically and marks the end `resolved=True`. Report support for the two flanks and the uncertainty of the array joins explicitly. The AGP places 397,594 bp before the core component, including the telomere-side component and gap placeholders. The cassette length fields report 8,311,179 bp because they include the core.
@@ -102,24 +104,39 @@ Using minimap2 `-x asm5` and merging query intervals at MAPQ ≥ 20, the six chr
 A satellite longer than the reads, with no variants to phase its copies, cannot be assembled. `finish --nominate-super` therefore also writes `end_catalog.tsv` (one row per chromosome end) and `ambiguity_groups.tsv`. They record what the data establish at each end and which endings remain possible beyond that point.
 
 - **Certain part and horizon.** The walk starts at the object's longest unitig and moves outward while each join is a graph overlap, read-supplied sequence, or an `ont-spanning` gap. The horizon is the last certain port. Its reason is `satellite` (next join is a `satellite-kmer` gap), `rdna` (`rna_tangle` gap), `core_telomere` (telomere on a core-depth unitig: the somatic end, with any germline extension absent from the graph), `no_telomere`, `no_graph_edge`, or `gap`.
-- **Candidate endings.** These are orphan telomeric caps linked to the horizon, with the evidence for each link. The evidence types are `graph` (reachable outward), `reads:n` (spanning reads under the `finish` boundary rules), `read-anchor:n`, `satellite-kmer` (the tip k-mer that `finish` uses) and `rdna` (rDNA horizon and rDNA-bearing cap). `read-anchor:n` counts reads that leave the horizon at its boundary and align to the cap at MAPQ ≥ `ont.min_catalog_link_mapq`, possibly inside it. A cap that another end reaches through certain joins is a resolved occurrence and links no end.
+- **Candidate endings.** These are orphan telomeric caps linked to the horizon, with the evidence for each link. The evidence types are `graph` (reachable outward), `reads:n` (spanning reads under the `finish` boundary rules), `read-anchor:n`, `satellite-kmer` (a label: the tip k-mer recurs in the cap, which never selects it) and `rdna` (rDNA horizon and rDNA-bearing cap). `read-anchor:n` counts reads that leave the horizon at its boundary and align to the cap at MAPQ ≥ `ont.min_catalog_link_mapq`, possibly inside it. A cap that another end reaches through certain joins is a resolved occurrence and links no end.
 - **Groups.** Ends are grouped when they share a candidate cap or an unresolved unitig, which is the graph-collapse criterion. Ends with merely similar repeat families are not grouped. A group with two or more ends lists the fusion interpretations that sequence alone permits, for exclusion with Hi-C. Caps linked to no end appear as groups without ends.
-- **Categories.** `resolved` means certain joins reach a non-core telomeric cap. `bounded` means the candidates belong to this end only, `shared` means another end shares them, and `open` means there is no candidate. `finish_choice` records the cap that `finish` placed beyond the horizon. An answer is certain when it holds for every candidate, and otherwise it depends on that choice.
+- **Categories.** The category describes the as-found walk and is not a call. `terminal_tract` means certain joins reach a non-core unitig whose outward end carries a telomere tract. `bounded` means the candidates belong to this end only, `shared` means another end shares them, and `open` means there is no candidate. `finish_choice` records the telomeric record the scaffold holds beyond the horizon across an uncertain declared gap; it is a placement, not a cap decision. An answer is certain when it holds for every candidate.
 
-DF5120 with ONT has eight `resolved` ends. Each of the other four is `bounded`, and no two ends share an ending.
+DF5120 with ONT has eight `terminal_tract` ends. Each of the other four is `bounded`, and no two ends share an ending.
 
 | End (published) | Output end | Horizon | Candidate endings |
 | --- | --- | --- | --- |
-| II 3′ | `SUPER_2:5p` | `utg000207l-`, rDNA | `utg000053l-` (finish choice), `utg000098l+`, `utg000213l+`, all rDNA-bearing |
-| III 5′ | `SUPER_5:5p` | `utg000103l+`, 132 bp satellite | `utg000150l-` (satellite k-mer; finish choice). Anchored reads extend up to 19.7 kb past the horizon without reaching it. |
+| II 3′ | `SUPER_2:5p` | `utg000207l-`, rDNA | `utg000053l-`, `utg000098l+`, `utg000213l+`, all rDNA-bearing |
+| III 5′ | `SUPER_5:5p` | `utg000103l+`, `no_telomere`; its tip carries a 132 bp satellite label | `utg000150l-` (satellite k-mer label only). Anchored reads extend up to 19.7 kb past the horizon without reaching it. |
 | IV 3′ | `SUPER_3:3p` | `utg000009l+`, core telomere | `utg000056l+` (2 read anchors; curated cap), `utg000197l+` (5 spanning reads, 2 anchors), `utg000160l+` (1 spanning read). The three caps share repeat k-mers. |
 | V 3′ | `SUPER_6:5p` | `utg000004l-`, core telomere | `utg000126l-` (4 spanning reads; curated cap), `utg000153l+` (15 read anchors; the somatic stub used by an older flank set) |
 
-`utg000056l` and `utg000126l` lie beyond telomeres on core unitigs, so `finish` does not place them. The catalog recovers both curated caps as candidates. Groups in PS1017 show the limit of the graph criterion. Without ONT input, most PS1017 ends stop without a telomere, and their outward graph regions merge through large tangles. One group links five ends through 53 unitigs.
+`utg000056l` and `utg000126l` lie beyond telomeres on core unitigs, so `finish` does not place them. The catalog lists both curated caps as candidates. Groups in PS1017 show the limit of the graph criterion. Without ONT input, most PS1017 ends stop without a telomere, and their outward graph regions merge through large tangles. One group links five ends through 53 unitigs.
+
+#### Candidate end records
+
+`end_candidates.json` lists every chromosome end, not only open ones, as one record. `finish` never writes a capped, complete or resolved verdict into it. Each end has an `as_found` record (the horizon unitig, which is the terminal record the scaffold ends with) and, under `candidates`, every candidate record. Both kinds carry the same observed attributes in `as_found` and in each candidate's `record`:
+
+| Field | Meaning |
+| --- | --- |
+| `record`, `strand` | GFA unitig and the orientation whose outward end faces the chromosome tip |
+| `length` | Unitig length in bp |
+| `tract` | `repeats`, `bp`, `offset_bp` (tip to tract) and `start`/`end` (zero-based half-open on the forward record) of the terminal telomere tract, with `terminal` (meets the terminal tract policy); `null` without a tract |
+| `depth`, `depth_ratio`, `depth_class` | Unitig depth, its ratio to core coverage, and `core`, `germline_like` (inside the `stoichiometry` germline ratio range) or `indeterminate`. The class is an attribute and never a cap decision. |
+| `graph_links` | Ports reachable from the outward end through dovetail edges |
+| `labels` | `rdna` (rDNA hits on the unitig) and `satellite` (recurring tip k-mer, `ont.satellite_label_kmer_bp` and `ont.satellite_label_min_repeats`) |
+
+A candidate adds `spanning_reads` and `anchor_reads`, the molecule counts behind its evidence; `as_found` adds `reads_at_horizon`. Scaffold coordinates are in `horizon.reference`. `category` follows the *Categories* rule above. `version` 2 adds `as_found`, the candidate `record`, `spanning_reads` and `anchor_reads`, and lists ends that already carry a tract.
 
 #### Anchored end candidates (`end_candidates.json`)
 
-`finish --nominate-super` also writes `end_candidates.json` (`version` 1), the contract for Nextflow steps that approve an edit. `end_catalog.tsv` and `ambiguity_groups.tsv` keep their columns; `candidate_molecules` stays the union of every molecule behind a candidate, and the JSON separates them. One family-support change applies to both: a family supports a cap for an end only when it is also placed on that end's certain flank or on a read anchored at the horizon. Before, a family placed only on the cap was attached to every end that reached the cap.
+`finish --nominate-super` also writes `end_candidates.json` (`version` 2), the contract for Nextflow steps that approve an edit. `end_catalog.tsv` and `ambiguity_groups.tsv` keep their columns; `candidate_molecules` stays the union of every molecule behind a candidate, and the JSON separates them. One family-support change applies to both: a family supports a cap for an end only when it is also placed on that end's certain flank or on a read anchored at the horizon. Before, a family placed only on the cap was attached to every end that reached the cap.
 
 - **Identity.** Each open end lists its horizon (port, reason, and AGP span in the output FASTA) and its candidates. A candidate has an ID `<end_id>><distal port>` and paths with IDs `<candidate_id>#<layer><n>`. `sources` records the path and SHA-256 of the primary GFA, the output `scaffolds.fasta`, and, when given, the raw GFA, the end-evidence JSON and both PAFs. `--end-evidence` must match the primary GFA digest, and the raw one when `--raw-gfa` is given.
 - **Evidence types.** `family` is phase support from end-evidence families, with `molecule_ids` of their members. `anchor` is reads that leave the horizon and align to the cap. `spanning` is molecules that cross the junction, with oriented flank coordinates (`left` on the horizon port, `right` on the cap, in the walk orientation of the port) and the layers that place them. `graph` and `raw-graph` mean a path exists; `satellite-kmer` and `rdna` are as in the catalog. A molecule counts once per junction across the primary and raw layers.

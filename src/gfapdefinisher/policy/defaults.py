@@ -97,7 +97,7 @@ class OntBridgingPolicy:
     )
     min_spanning_reads: PolicyValue[int] = PolicyValue(
         value=2,
-        justification="Minimum distinct spanning reads required to confirm physical bridging across the satellite array and declare END_COMPLETE.",
+        justification="Minimum distinct spanning reads required to declare a spanning-read N gap across the satellite array. Reaching the floor places a gap in the scaffold; it never calls an end capped.",
         provenance="@pgonzale60 biological ratification on Issue #57; BIO-004",
         provisional=False,
     )
@@ -111,6 +111,18 @@ class OntBridgingPolicy:
         value=20,
         justification="Minimum mapping quality of a read's alignment to a candidate cap, when the read also leaves a chromosome-end horizon at its boundary, for the end catalog to list the cap as a possible ending (read-anchor evidence). The cap alignment may start inside the cap, so mapping uniqueness replaces the boundary check; MAPQ 20 (about 1% misplacement) is the uniqueness floor used in the benchmark terminal-evidence audits.",
         provenance="Benchmark terminal-evidence audits in docs/; issue #80",
+        provisional=True,
+    )
+    satellite_label_kmer_bp: PolicyValue[int] = PolicyValue(
+        value=15,
+        justification="Length of the k-mer counted in the outward tip of a record to label it satellite-terminated. The label annotates a candidate record; it selects and caps nothing.",
+        provenance="Issue #98; carried over from the removed satellite capping heuristic as a label-only parameter",
+        provisional=True,
+    )
+    satellite_label_min_repeats: PolicyValue[int] = PolicyValue(
+        value=5,
+        justification="Minimum recurrences of the dominant tip k-mer for the satellite label. Below it the tip is not called satellite; above it the label only annotates the candidate record.",
+        provenance="Issue #98; carried over from the removed satellite capping heuristic as a label-only parameter",
         provisional=True,
     )
     max_proposal_path_segments: PolicyValue[int] = PolicyValue(

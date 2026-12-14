@@ -5,9 +5,10 @@
 staged inputs, ``gfapdefinisher finish`` is run in-process and its own end catalog and telomere tracts are
 compared with the audit:
 
-(a) an end the audit leaves OPEN must not be reported as resolved or capped;
-(b) where the tool caps an end whose audit cap is a named unitig, record and strand must equal the audit's;
-(c) every reported telomere tract must be a substring of an input GFA record or a staged read (no padding).
+(a) an end the audit leaves OPEN must not be reported as ending in a telomere tract;
+(b) where the audit's cap is a named unitig, the end's as-found record or one of its candidates must be
+    that record with the audit's strand (the tool lists candidates; it calls nothing capped);
+(c) every reported telomere tract must be a substring of an input GFA record (no padding, no stitching).
 
 Each currently failing assertion is an ``xfail(strict=True)`` so a fix flips it to a failure to be removed.
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import json
 from collections import Counter, defaultdict
 from functools import cache
 from pathlib import Path
@@ -89,22 +91,16 @@ TOOL_ENDS: dict[str, dict[tuple[str, str], tuple[str, bool]]] = {
 }
 
 # (check, sample, chrom, end) -> what the tool does today. Keep in step with the audit: strict xfails flip on a fix.
-SOMATIC = "caps with the somatic core-unitig telomere instead of the audit's distal germline cap"
 XFAIL: dict[tuple[str, str, str, str], str] = {
     ("a", "PS1017", "X", "5p"): (
-        "resolves X 5p (SUPER_11:5p, telomere tract, 44.6 kb inside the frozen tip) although the audit leaves it open"
-    ),
-    ("b", "DF5120", "IV", "3p"): f"IV 3p {SOMATIC} (utg000009l, not utg000056l)",
-    ("b", "DF5120", "V", "3p"): f"V 3p {SOMATIC} (utg000004l, not utg000126l)",
-    ("c", "PS1017", "V", "5p"): (
-        "V 5p tract is spliced inside the repeat from utg000307l and utg000251l (1205 + 460 TTAGGC with a 1 bp loss)"
-        " and occurs in no GFA record"
+        "X 5p (SUPER_11:5p) ends in a telomere tract 44.6 kb inside the frozen tip, which the audit leaves open"
     ),
 }
-XFAIL_SAMPLE: dict[tuple[str, str], str] = {
-    ("c", "PS1017"): "SUPER_5:3p cap tract is stitched from two unitigs and is contiguous in no GFA record",
-    ("c", "PS2068"): "utg000782l:3p 10 kb tract is stitched from several unitigs and is contiguous in no GFA record",
-}
+
+
+# Audit caps beyond a core-unitig telomere are listed only through ONT alignments (read anchors and spanning reads);
+# from the graph alone `finish` lists the somatic core unitig. Skip when the PAF is not staged.
+NEEDS_ONT_PAF = {("DF5120", "IV", "3p"), ("DF5120", "V", "3p")}
 
 
 def marks_for(check: str, sample: str, chrom: str, end: str):
@@ -152,6 +148,10 @@ def read_catalog(out: Path) -> dict[str, dict[str, str]]:
         return {r["end_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
 
 
+def read_candidates(out: Path) -> dict[str, dict]:
+    return {e["end_id"]: e for e in json.loads((out / "end_candidates.json").read_text())["ends"]}
+
+
 def read_tracts(out: Path) -> dict[tuple[str, str], tuple[int, int]]:
     tracts = {}
     for line in (out / "telomeres.bed").read_text().splitlines():
@@ -170,16 +170,21 @@ def tool_end(out: Path, sample: str, chrom: str, end: str):
     return end_id, reversed_, read_catalog(out)[end_id], read_tracts(out).get((scaffold, side))
 
 
-def tool_capped(row: dict[str, str], tract) -> bool:
-    return row["category"] == "resolved" or tract is not None
+def tool_tract(row: dict[str, str], tract) -> bool:
+    """Whether the end is found ending in a telomere tract. It is an observation, not a cap call."""
+    return row["category"] == "terminal_tract" or tract is not None
 
 
-def tool_cap(row: dict[str, str], reversed_: bool, side: str) -> tuple[str, str]:
-    """Cap unitig and its strand in the audit's orientation."""
-    port = row["finish_choice"] or row["horizon_port"]
-    record, strand = port[:-1], port[-1]
-    forward = strand if side == "3p" else flip(strand)
-    return record, flip(forward) if reversed_ else forward
+def tool_records(out: Path, end_id: str, reversed_: bool) -> set[tuple[str, str]]:
+    """As-found record and candidate records of one end, as (unitig, strand) in the audit's orientation."""
+    side = end_id.split(":")[1]
+    end = read_candidates(out)[end_id]
+    listed = {(r["record"], r["strand"]) for r in [end["as_found"], *(c["record"] for c in end["candidates"])]}
+    oriented = set()
+    for record, strand in listed:
+        forward = strand if side == "3p" else flip(strand)
+        oriented.add((record, flip(forward) if reversed_ else forward))
+    return oriented
 
 
 @cache
@@ -307,20 +312,20 @@ OPEN_ROWS = [r for r in AUDIT if r["sample"] in STAGED and r["audit_call"] == "O
         for r in OPEN_ROWS
     ],
 )
-def test_open_end_is_not_resolved_or_capped(finish_dir, row):
+def test_open_end_does_not_end_in_a_telomere_tract(finish_dir, row):
     out = finish_dir(row["sample"])
     found = tool_end(out, row["sample"], row["chrom"], row["end"])
-    if found is None:  # no scaffold end reaches this tip, so the tool claims nothing
+    if found is None:  # no scaffold end reaches this tip, so the tool reports nothing
         return
     end_id, _, cat, tract = found
-    assert not tool_capped(cat, tract), (
+    assert not tool_tract(cat, tract), (
         f"{end_id} is {cat['category']}"
         + (f" with a telomere tract at {tract}" if tract else "")
         + f" but the audit leaves {row['chrom']} {row['end']} open"
     )
 
 
-# ---- (b) cap record and strand ----------------------------------------------------------------------------------
+# ---- (b) the audit's cap is a listed record ---------------------------------------------------------------------
 
 CAP_ROWS = [r for r in AUDIT if r["sample"] in STAGED and r["cap_record"].startswith("utg")]
 
@@ -334,18 +339,27 @@ CAP_ROWS = [r for r in AUDIT if r["sample"] in STAGED and r["cap_record"].starts
         for r in CAP_ROWS
     ],
 )
-def test_capped_end_matches_audit_cap(finish_dir, row):
+def test_audit_cap_is_a_listed_record_of_the_end(finish_dir, row):
     out = finish_dir(row["sample"])
     found = tool_end(out, row["sample"], row["chrom"], row["end"])
     if found is None:
         pytest.skip("no finish scaffold end reaches this tip")
     end_id, reversed_, cat, tract = found
-    if not tool_capped(cat, tract):
-        pytest.skip(f"{end_id} is not capped by the tool")
-    record, strand = tool_cap(cat, reversed_, end_id.split(":")[1])
-    assert record == row["cap_record"], f"{end_id} caps with {record}, the audit's cap is {row['cap_record']}"
+    if (row["sample"], row["chrom"], row["end"]) in NEEDS_ONT_PAF and not (
+        BENCH / row["sample"] / "ont_to_utgs.paf"
+    ).exists():
+        pytest.skip(
+            f"{row['sample']} ONT alignments (ont_to_utgs.paf) not staged; the cap is reachable only through them"
+        )
+    if not tool_tract(cat, tract) and not read_candidates(out)[end_id]["candidates"]:
+        pytest.skip(f"{end_id} has no tract and no candidate record")
+    listed = tool_records(out, end_id, reversed_)
+    records = {record for record, _ in listed}
+    assert row["cap_record"] in records, f"{end_id} lists {sorted(records)}, the audit's cap is {row['cap_record']}"
     if row["cap_strand"]:
-        assert strand == row["cap_strand"], f"{end_id} cap strand {strand}, audit {row['cap_strand']}"
+        assert (row["cap_record"], row["cap_strand"]) in listed, (
+            f"{end_id} lists {row['cap_record']} on the wrong strand"
+        )
 
 
 # ---- (c) no synthetic telomere padding --------------------------------------------------------------------------
@@ -373,18 +387,7 @@ def test_cap_tract_is_input_sequence(finish_dir, row):
     assert not bad, f"cap tract {bad} is not a substring of any GFA record or staged read"
 
 
-@pytest.mark.parametrize(
-    "sample",
-    [
-        pytest.param(
-            s,
-            marks=[pytest.mark.xfail(strict=True, reason=f"#94: {XFAIL_SAMPLE[('c', s)]}")]
-            if ("c", s) in XFAIL_SAMPLE
-            else [],
-        )
-        for s in STAGED
-    ],
-)
+@pytest.mark.parametrize("sample", STAGED)
 def test_every_reported_tract_is_input_sequence(finish_dir, sample):
     out = finish_dir(sample)
     bad = unsupported_tracts(out, sample)

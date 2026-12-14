@@ -95,7 +95,6 @@ class ResolutionType(str, Enum):
     SOMATIC_ALLELIC_BUBBLE = "somatic_allelic_bubble"
     INTERCALARY_GRS_BRIDGE = "intercalary_grs_bridge"
     PDE_TERMINAL_CAP = "pde_terminal_cap"
-    SUBTELOMERIC_SATELLITE_CAP = "subtelomeric_satellite_cap"
 
     # Lowercase aliases
     sat_gap_variable = "sat_gap_variable"
@@ -110,7 +109,6 @@ class ResolutionType(str, Enum):
     somatic_allelic_bubble = "somatic_allelic_bubble"
     intercalary_grs_bridge = "intercalary_grs_bridge"
     pde_terminal_cap = "pde_terminal_cap"
-    subtelomeric_satellite_cap = "subtelomeric_satellite_cap"
 
 
 IntervalQuirk = ResolutionType
@@ -295,7 +293,6 @@ class ResolutionRecord:
         read_count: Total distinct reads supporting this segment/feature.
         core_coverage_bp_median: Somatic core reference depth ($C_{core}$).
         core_depth_ratio: Feature depth relative to somatic core coverage ($D / C_{core}$).
-        representative_sequence_selected: Whether a real read sequence was chosen (BIO-004).
         sequence_provenance: Empirical provenance string.
         unpolished: Whether representative sequence is unpolished raw long-read data.
         notes: Contextual notes or provenance information.
@@ -323,7 +320,6 @@ class ResolutionRecord:
     read_count: int | None = None
     core_coverage_bp_median: float | None = None
     core_depth_ratio: float | None = None
-    representative_sequence_selected: bool = False
     sequence_provenance: str | None = None
     unpolished: bool = False
     notes: str = ""
@@ -352,7 +348,6 @@ class ResolutionRecord:
         read_count: int | None = None,
         core_coverage_bp_median: float | None = None,
         core_depth_ratio: float | None = None,
-        representative_sequence_selected: bool = False,
         sequence_provenance: str | None = None,
         unpolished: bool = False,
         notes: str = "",
@@ -397,7 +392,6 @@ class ResolutionRecord:
         self.read_count = read_count
         self.core_coverage_bp_median = core_coverage_bp_median
         self.core_depth_ratio = core_depth_ratio
-        self.representative_sequence_selected = representative_sequence_selected
         self.sequence_provenance = sequence_provenance
         self.unpolished = unpolished
         self.notes = notes
@@ -441,7 +435,6 @@ class ResolutionRecord:
             str(self.read_count) if self.read_count is not None else "",
             str(self.core_coverage_bp_median) if self.core_coverage_bp_median is not None else "",
             str(self.core_depth_ratio) if self.core_depth_ratio is not None else "",
-            str(self.representative_sequence_selected),
             self.sequence_provenance or "",
             str(self.unpolished),
             self.notes,
@@ -473,7 +466,6 @@ RESOLUTION_TSV_COLUMNS: list[str] = [
     "read_count",
     "core_coverage_bp_median",
     "core_depth_ratio",
-    "representative_sequence_selected",
     "sequence_provenance",
     "unpolished",
     "notes",
@@ -571,8 +563,6 @@ def parse_resolutions_tsv(file: TextIO | Path | str) -> list[ResolutionRecord]:
             unitig_ids = tuple(x.strip() for x in utg_str.split(",") if x.strip())
             excl_utg_str = row.get("excluded_unitig_ids", "")
             excluded_unitig_ids = tuple(x.strip() for x in excl_utg_str.split(",") if x.strip())
-            rep_sel_raw = row.get("representative_sequence_selected", "").lower()
-            rep_sel = rep_sel_raw in ("true", "1")
             seq_prov = row.get("sequence_provenance", "").strip() or None
             unpol_raw = row.get("unpolished", "").strip().lower()
             unpolished = unpol_raw in ("true", "1")
@@ -598,7 +588,6 @@ def parse_resolutions_tsv(file: TextIO | Path | str) -> list[ResolutionRecord]:
                     read_count=_to_int_or_none(row, "read_count"),
                     core_coverage_bp_median=_to_float_or_none(row, "core_coverage_bp_median"),
                     core_depth_ratio=_to_float_or_none(row, "core_depth_ratio"),
-                    representative_sequence_selected=rep_sel,
                     sequence_provenance=seq_prov,
                     unpolished=unpolished,
                     notes=row.get("notes", ""),
@@ -1181,7 +1170,6 @@ def collect_features(
                 agp_linkage_evidence="unbridged",
                 unitig_ids=(ev.segment_name,),
                 core_coverage_bp_median=core_coverage,
-                representative_sequence_selected=False,
                 notes="Unbridged variable satellite gap",
             )
             resolution_records.append(q_rec)

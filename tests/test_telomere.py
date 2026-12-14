@@ -1,5 +1,6 @@
 """Unit tests for native terminal telomere tract scanner."""
 
+from gfapdefinisher.policy import DEFAULT_POLICY
 from gfapdefinisher.telomere import TerminalTelomereCall, TerminalTelomereResult, scan_terminal_tract
 
 
@@ -166,3 +167,19 @@ def test_custom_policy_parameter_passing():
         is_suffix=False,
     )
     assert call_cust.is_terminal_cap is True
+
+
+def test_overlap_inside_a_terminal_tract_is_detected_on_either_record():
+    from gfapdefinisher.telomere import overlap_in_terminal_tract
+
+    motif = DEFAULT_POLICY.telomere.motif_forward.value
+    tract_end = "C" * 500 + motif * 200
+    tract_start = motif * 200 + "G" * 500
+
+    # The overlap lies in the left record's terminal tract, or in the right record's.
+    assert overlap_in_terminal_tract(tract_end, "A" * 3000, 600)
+    assert overlap_in_terminal_tract("A" * 3000, tract_start, 600)
+    # The overlap reaches past the tract into unique sequence: the join fuses no tract.
+    assert not overlap_in_terminal_tract(tract_end, "A" * 3000, 1500)
+    assert not overlap_in_terminal_tract(tract_start, "A" * 3000, 600)
+    assert not overlap_in_terminal_tract(tract_end, tract_start, 0)

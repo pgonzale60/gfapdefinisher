@@ -29,6 +29,12 @@ def _random_seq(rng: random.Random, n: int) -> str:
     return "".join(rng.choice("ACGT") for _ in range(n))
 
 
+def _ledger_ev(telomeric: bool = False, rdna_hit_count: int = 0, **extra) -> SimpleNamespace:
+    """Ledger evidence with the fields the catalog and candidate records read."""
+    fields = {"telomere_tract_bp": None, "telomere_offset_bp": None, "telomere_fwd_count": 0, "telomere_rev_count": 0}
+    return SimpleNamespace(has_terminal_telomere=telomeric, rdna_hit_count=rdna_hit_count, **(fields | extra))
+
+
 def test_ends_sharing_an_unresolved_satellite_form_one_group_with_a_fusion_interpretation():
     rng = random.Random(7)
     unit = _random_seq(rng, 132)
@@ -73,8 +79,8 @@ def test_ends_sharing_an_unresolved_satellite_form_one_group_with_a_fusion_inter
     entries, groups = build_end_catalog(graph, ledger, agp, orphan_caps, core_coverage=60.0)
     by_end = {e.end_id: e for e in entries}
 
-    assert by_end["SUPER_1:5p"].category == EndCategory.RESOLVED
-    assert by_end["SUPER_2:5p"].category == EndCategory.RESOLVED
+    assert by_end["SUPER_1:5p"].category == EndCategory.TERMINAL
+    assert by_end["SUPER_2:5p"].category == EndCategory.TERMINAL
     for end_id, core, chosen in (("SUPER_1:3p", "coreA+", "capX+"), ("SUPER_2:3p", "coreB+", "capY+")):
         entry = by_end[end_id]
         assert entry.horizon_port == core
@@ -450,9 +456,7 @@ def _two_cap_fixture(tmp_path: Path, *, rdna: bool = False, extra_placements=(),
     graph.add_edge("capL+", "coreA+", "100M")
     telomeric = {"capL-", "capX+", "capY+"}
     ledger = {
-        f"{name}{s}": SimpleNamespace(
-            has_terminal_telomere=f"{name}{s}" in telomeric, rdna_hit_count=int(rdna and name.startswith("cap"))
-        )
+        f"{name}{s}": _ledger_ev(f"{name}{s}" in telomeric, int(rdna and name.startswith("cap")))
         for name in seqs
         for s in "+-"
     }
@@ -484,7 +488,15 @@ def _candidates(tmp_path: Path, paf_hits=None, raw_graph=None, raw_paf_hits=None
         raw_graph=raw_graph,
         raw_paf_hits=raw_paf_hits,
     )
-    payload = build_end_candidates(entries, agp, evidence, {"primary_gfa": {"path": "p.gfa", "sha256": "abc"}})
+    payload = build_end_candidates(
+        entries,
+        agp,
+        evidence,
+        {"primary_gfa": {"path": "p.gfa", "sha256": "abc"}},
+        graph=graph,
+        ledger_map=ledger,
+        core_coverage=60.0,
+    )
     ends = {e["end_id"]: e for e in payload["ends"]}
     return payload, ends["SUPER_1:3p"], {c["candidate_id"]: c for c in ends["SUPER_1:3p"]["candidates"]}
 
@@ -492,7 +504,7 @@ def _candidates(tmp_path: Path, paf_hits=None, raw_graph=None, raw_paf_hits=None
 def test_shared_family_evidence_keeps_two_candidates_ambiguous_and_unassigned(tmp_path: Path):
     payload, end, cands = _candidates(tmp_path)
 
-    assert payload["version"] == 1
+    assert payload["version"] == 2
     assert payload["sources"]["primary_gfa"]["sha256"] == "abc"
     assert end["horizon"]["port"] == "coreA+"
     assert end["horizon"]["reference"] == {"object_id": "SUPER_1", "start": 3001, "end": 23000, "orientation": "+"}
@@ -663,7 +675,7 @@ def test_cli_finish_writes_end_candidates_and_keeps_the_catalog_contract(tmp_pat
     with_raw = finish(tmp_path / "raw", "--raw-gfa", str(raw), "--raw-ont-paf", str(raw_paf))
 
     for name, payload in (("primary", primary_only), ("raw", with_raw)):
-        assert payload["version"] == 1
+        assert payload["version"] == 2
         fasta = tmp_path / name / "scaffolds.fasta"
         assert payload["sources"]["reference_fasta"]["sha256"] == hashlib.sha256(fasta.read_bytes()).hexdigest()
     assert primary_only["sources"].keys() == {"primary_gfa", "reference_fasta", "end_evidence"}
@@ -712,11 +724,7 @@ def _two_chromosome_candidates(tmp_path: Path, paf_hits=None):
     graph.add_edge("capL+", "coreA+", "100M")
     graph.add_edge("capM+", "coreB+", "100M")
     telomeric = {"capL-", "capM-", "capX+", "capY+"}
-    ledger = {
-        f"{name}{s}": SimpleNamespace(has_terminal_telomere=f"{name}{s}" in telomeric, rdna_hit_count=0)
-        for name in seqs
-        for s in "+-"
-    }
+    ledger = {f"{name}{s}": _ledger_ev(f"{name}{s}" in telomeric) for name in seqs for s in "+-"}
     orphan_caps = {name: (f"{name}+", f"{name}-") for name in ("capX", "capY")}
     agp = []
     for obj, (cap5, core) in {"SUPER_1": ("capL", "coreA"), "SUPER_2": ("capM", "coreB")}.items():
@@ -750,7 +758,7 @@ def _two_chromosome_candidates(tmp_path: Path, paf_hits=None):
     entries, _ = build_end_catalog(
         graph, ledger, agp, orphan_caps, core_coverage=60.0, paf_hits=paf_hits, end_evidence=evidence
     )
-    payload = build_end_candidates(entries, agp, evidence, {})
+    payload = build_end_candidates(entries, agp, evidence, {}, graph=graph, ledger_map=ledger, core_coverage=60.0)
     statuses = {c["candidate_id"]: c["status"] for e in payload["ends"] for c in e["candidates"]}
     (family,) = payload["families"]
     return statuses, family
@@ -800,8 +808,14 @@ def test_a_lone_candidate_on_an_end_sharing_unresolved_unitigs_is_not_unique_wit
             category=category,
         )
 
+    graph = BidirectedGraph()
+    graph.add_segment("coreA", 20000, depth=60.0, sequence="A" * 20000)
+    graph.add_segment("capX", 3000, depth=5.0, sequence="C" * 3000)
+    ledger = {f"{name}{s}": _ledger_ev() for name in ("coreA", "capX") for s in "+-"}
     status = {
-        category: build_end_candidates([end(category)], [], None, {})["ends"][0]["candidates"][0]
+        category: build_end_candidates(
+            [end(category)], [], None, {}, graph=graph, ledger_map=ledger, core_coverage=60.0
+        )["ends"][0]["candidates"][0]
         for category in (EndCategory.BOUNDED, EndCategory.SHARED)
     }
     assert status[EndCategory.BOUNDED]["status"] == "unique"
@@ -858,3 +872,76 @@ def test_build_end_catalog_streams_paf_path_equivalently(tmp_path: Path):
     )
     assert entries_stream == entries_mem
     assert groups_stream == groups_mem
+
+
+def test_candidate_records_carry_observed_attributes_and_no_verdict():
+    rng = random.Random(3)
+    graph = BidirectedGraph()
+    graph.add_segment("coreA", 20000, depth=60.0, sequence=_random_seq(rng, 20000))
+    graph.add_segment("capX", 3000, depth=5.0, sequence=_random_seq(rng, 3000))
+    graph.add_segment("capT", 4000, depth=4.0, sequence=_random_seq(rng, 4000))
+    graph.add_edge("coreA+", "capX+", "100M")
+    ledger = {f"{name}{s}": _ledger_ev() for name in ("coreA", "capX", "capT") for s in "+-"}
+    # capX- ends in a 210 bp tract 10 bp from its tip; capT+ ends in one at its tip.
+    ledger["capX-"] = _ledger_ev(True, telomere_tract_bp=210, telomere_offset_bp=10, telomere_fwd_count=35)
+    ledger["capT+"] = _ledger_ev(True, telomere_tract_bp=300, telomere_offset_bp=0, telomere_fwd_count=50)
+    ledger["capX+"] = _ledger_ev(rdna_hit_count=2)
+
+    open_end = EndCatalogEntry(
+        "SUPER_1",
+        "3p",
+        ("coreA+",),
+        (),
+        "coreA+",
+        HorizonReason.NO_TELOMERE,
+        candidates=[CandidateEnding("capX-", ("graph", "reads:2"), molecule_ids=("r1", "r2"))],
+        category=EndCategory.BOUNDED,
+    )
+    terminal_end = EndCatalogEntry("SUPER_2", "3p", ("capT+",), (), "capT+", None, category=EndCategory.TERMINAL)
+
+    payload = build_end_candidates(
+        [open_end, terminal_end], [], None, {}, graph=graph, ledger_map=ledger, core_coverage=60.0
+    )
+    open_json, terminal_json = payload["ends"]
+
+    assert open_json["as_found"] | {"graph_links": None} == {
+        "record": "coreA",
+        "strand": "+",
+        "length": 20000,
+        "tract": None,
+        "depth": 60.0,
+        "depth_ratio": 1.0,
+        "depth_class": "core",
+        "graph_links": None,
+        "labels": [],
+        "reads_at_horizon": None,
+    }
+    assert open_json["as_found"]["graph_links"] == ["capX+"]
+
+    (cand,) = open_json["candidates"]
+    assert cand["record"]["record"] == "capX" and cand["record"]["strand"] == "-"
+    # Minus strand: the tract's outward end is the forward record's start, offset from it by 10 bp.
+    assert cand["record"]["tract"] == {
+        "repeats": 35,
+        "bp": 210,
+        "offset_bp": 10,
+        "start": 10,
+        "end": 220,
+        "terminal": True,
+    }
+    assert cand["record"]["depth_class"] == "germline_like"
+    assert cand["record"]["depth_ratio"] == pytest.approx(5.0 / 60.0)
+    assert cand["spanning_reads"] == 0 and cand["anchor_reads"] == 0
+
+    # An end already terminated by a tract is listed too, with its record and no candidates.
+    assert terminal_json["category"] == "terminal_tract"
+    assert terminal_json["as_found"]["tract"] == {
+        "repeats": 50,
+        "bp": 300,
+        "offset_bp": 0,
+        "start": 3700,
+        "end": 4000,
+        "terminal": True,
+    }
+    assert terminal_json["candidates"] == []
+    assert not {"capped", "complete", "resolved"} & {str(v) for e in payload["ends"] for v in e.values()}

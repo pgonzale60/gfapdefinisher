@@ -313,10 +313,8 @@ class RdnaResolution:
     path: list[SegmentPort]
     sequence: str | None = None
     distal_cap_port: SegmentPort | None = None
-    capped_via_heuristic: bool = False
     reached_distal_cap: bool = False
     unlinked_join_indices: tuple[int, ...] = ()
-    excluded_unitigs: tuple[str, ...] = ()
     is_intercalary: bool = False
     exit_stem_port: SegmentPort | None = None
     exact_dovetail_exit: bool = True
@@ -331,10 +329,8 @@ class RdnaResolution:
         path: list[SegmentPort] | None = None,
         sequence: str | None = None,
         distal_cap_port: SegmentPort | None = None,
-        capped_via_heuristic: bool = False,
         reached_distal_cap: bool = False,
         unlinked_join_indices: tuple[int, ...] = (),
-        excluded_unitigs: tuple[str, ...] = (),
         *,
         quirk_record: ResolutionRecord | None = None,
         is_intercalary: bool = False,
@@ -352,10 +348,8 @@ class RdnaResolution:
         self.path = path if path is not None else []
         self.sequence = sequence
         self.distal_cap_port = distal_cap_port
-        self.capped_via_heuristic = capped_via_heuristic
         self.reached_distal_cap = reached_distal_cap
         self.unlinked_join_indices = unlinked_join_indices
-        self.excluded_unitigs = excluded_unitigs
         self.is_intercalary = is_intercalary
         self.exit_stem_port = exit_stem_port
         self.exact_dovetail_exit = exact_dovetail_exit
@@ -788,62 +782,6 @@ class RdnaCassetteResolver:
 
         return True
 
-    def find_candidate_heuristic_rdna_caps(
-        self,
-        expected_dir: Strand | None,
-        visited_ids: set[str],
-        consumed_rdna: set[str] | None = None,
-    ) -> list[SegmentPort]:
-        """Find orphan rDNA-bearing telomeric cap unitigs matching orientation and purity criteria."""
-        candidates: list[SegmentPort] = []
-        for seg_id in sorted(self.graph.segments.keys()):
-            if seg_id in visited_ids or (consumed_rdna and seg_id in consumed_rdna):
-                continue
-            if self._is_contaminant_unitig(seg_id):
-                continue
-            if not self.is_rdna_unitig(seg_id):
-                continue
-
-            p_fwd = SegmentPort(seg_id, Strand.FORWARD)
-            p_rev = SegmentPort(seg_id, Strand.REVERSE)
-            if self.graph.degree(p_fwd) != 0 or self.graph.degree(p_rev) != 0:
-                continue
-
-            if self._get_usco_count(seg_id) != 0:
-                continue
-
-            has_fwd = self._has_terminal_telomere(p_fwd)
-            has_rev = self._has_terminal_telomere(p_rev)
-            if has_fwd == has_rev:
-                continue
-
-            cand_port = SegmentPort(seg_id, Strand.FORWARD if has_fwd else Strand.REVERSE)
-            if not self.is_consistent_rdna_orientation(cand_port, expected_dir):
-                continue
-
-            candidates.append(cand_port)
-
-        candidates.sort(
-            key=lambda p: (
-                -self._get_rdna_hit_count(p.name),
-                -(self.graph.segments[p.name].length if p.name in self.graph.segments else 0),
-                p.name,
-            )
-        )
-        return candidates
-
-    def find_heuristic_rdna_cap(
-        self,
-        expected_dir: Strand | None,
-        visited_ids: set[str],
-        consumed_rdna: set[str] | None = None,
-    ) -> SegmentPort | None:
-        """Find an orphan rDNA-bearing telomeric cap unitig matching orientation and purity criteria."""
-        candidates = self.find_candidate_heuristic_rdna_caps(expected_dir, visited_ids, consumed_rdna=consumed_rdna)
-        if len(candidates) == 0:
-            return None
-        return candidates[0]
-
     def _find_entry_stems(self) -> list[SegmentPort]:
         """Identify chromosome core stems connecting to rDNA-bearing unitigs."""
         rdna_segments = self._get_rdna_segments()
@@ -1113,7 +1051,7 @@ class RdnaCassetteResolver:
         notes: str = "",
         consumed_rdna: set[str] | None = None,
     ) -> RdnaResolution:
-        """Resolve rDNA cassette walk from a core entry stem to a distal cap (graph-connected or heuristic)."""
+        """Resolve rDNA cassette walk from a core entry stem to a distal cap over graph edges."""
         active_consumed = self.consumed_rdna if consumed_rdna is None else consumed_rdna
         outgoing = self.graph.get_outgoing(entry_port)
         rdna_neighbors = [e.to_port for e in outgoing if self.is_rdna_unitig(e.to_port)]
@@ -1138,7 +1076,6 @@ class RdnaCassetteResolver:
                     side=side,
                     resolution_type=ResolutionType.RDNA_CASSETTE,
                     unitig_ids=(),
-                    representative_sequence_selected=False,
                     notes="Spurious/secondary entry port: all immediate rDNA neighbors already consumed",
                 ),
                 path=[],
@@ -1198,7 +1135,6 @@ class RdnaCassetteResolver:
                 agp_linkage_evidence="graph-walk",
                 unitig_ids=all_unitigs,
                 core_coverage_bp_median=core_cov,
-                representative_sequence_selected=assembled_seq is not None,
                 notes=res_notes,
             )
 
@@ -1224,7 +1160,6 @@ class RdnaCassetteResolver:
                 path=path_to_cap,
                 sequence=assembled_seq,
                 distal_cap_port=cap_port,
-                capped_via_heuristic=False,
                 reached_distal_cap=True,
             )
 
@@ -1300,25 +1235,11 @@ class RdnaCassetteResolver:
         else:
             full_path = list(unresolved_path)
 
-        distal_cap_port: SegmentPort | None = None
-        capped_via_heuristic = False
-        excluded_unitigs: tuple[str, ...] = ()
-        chained = [p for p in full_path if self.is_rdna_unitig(p)]
-        if len(chained) >= 1:
-            expected_dir = self._effective_rdna_dir(chained[0])
-            visited = {p.name for p in full_path}
-            candidates = self.find_candidate_heuristic_rdna_caps(expected_dir, visited, consumed_rdna=active_consumed)
-            if len(candidates) > 0:
-                distal_cap_port = candidates[0]
-                capped_via_heuristic = True
-                if len(candidates) > 1:
-                    excluded_unitigs = tuple(c.name for c in candidates[1:])
-
         is_intercalary = False
         exit_stem_port: SegmentPort | None = None
         exact_dovetail_exit = True
 
-        if not capped_via_heuristic and distal_cap_port is None and len(full_path) > 1:
+        if len(full_path) > 1:
             cand_exits: list[tuple[SegmentPort, bool]] = []
             last_port = full_path[-1]
             for edge in self.graph.get_outgoing(last_port):
@@ -1365,8 +1286,6 @@ class RdnaCassetteResolver:
             for p in full_path
             if p.name != entry_port.name and (exit_stem_port is None or p.name != exit_stem_port.name)
         )
-        if distal_cap_port is not None:
-            all_unitigs = all_unitigs + (distal_cap_port.name,)
         if not all_unitigs and len(full_path) > 0:
             all_unitigs = tuple(p.name for p in full_path)
         path_len = self.compute_path_length(full_path) if len(full_path) > 0 else None
@@ -1385,15 +1304,6 @@ class RdnaCassetteResolver:
                 f"Intercalary rDNA cassette connecting {entry_port.to_symbol()} to {exit_stem_port.to_symbol()}"
             )
             resolved_flag = True
-        elif capped_via_heuristic and distal_cap_port is not None:
-            right_str = distal_cap_port.to_symbol()
-            agp_component = "U"
-            agp_evidence = "rna_tangle"
-            unresolved_res_notes = (
-                f"rDNA cassette tangle capped via heuristic at distal cap {distal_cap_port.to_symbol()}"
-            )
-            unresolved_end_notes = f"Shared exempt rDNA cassette capped via heuristic at {distal_cap_port.to_symbol()}"
-            resolved_flag = False
         else:
             right_str = None
             agp_component = "U"
@@ -1429,9 +1339,7 @@ class RdnaCassetteResolver:
             agp_linkage_evidence=agp_evidence,
             unitig_ids=all_unitigs,
             core_coverage_bp_median=unresolved_cov,
-            representative_sequence_selected=assembled_seq is not None,
             notes=unresolved_res_notes,
-            excluded_unitig_ids=excluded_unitigs,
         )
 
         end_state_record = EndStateRecord(
@@ -1447,7 +1355,6 @@ class RdnaCassetteResolver:
         for p in full_path:
             if p.name != entry_port.name and (exit_stem_port is None or p.name != exit_stem_port.name):
                 active_consumed.add(p.name)
-        active_consumed.update(excluded_unitigs)
         self.consumed_rdna.update(active_consumed)
 
         return RdnaResolution(
@@ -1458,11 +1365,8 @@ class RdnaCassetteResolver:
             resolution_record=resolution_record,
             path=full_path,
             sequence=assembled_seq,
-            distal_cap_port=distal_cap_port,
-            capped_via_heuristic=capped_via_heuristic,
             reached_distal_cap=False,
             unlinked_join_indices=tuple(unlinked_join_indices),
-            excluded_unitigs=excluded_unitigs,
             is_intercalary=is_intercalary,
             exit_stem_port=exit_stem_port,
             exact_dovetail_exit=exact_dovetail_exit,
@@ -1502,7 +1406,6 @@ class RdnaCassetteResolver:
                 agp_linkage_evidence="unresolved-tangle",
                 unitig_ids=(),
                 core_coverage_bp_median=None,
-                representative_sequence_selected=False,
                 notes="Unresolved rDNA cassette tangle: no entry anchor found" if not notes else notes,
             )
             end_state_record = EndStateRecord(
@@ -1523,7 +1426,6 @@ class RdnaCassetteResolver:
                 path=[],
                 sequence=None,
                 distal_cap_port=None,
-                capped_via_heuristic=False,
                 reached_distal_cap=False,
             )
 
@@ -1561,7 +1463,6 @@ class RdnaCassetteResolver:
                 agp_linkage_evidence="unresolved-tangle",
                 unitig_ids=(seg_name,),
                 core_coverage_bp_median=seg.depth if seg is not None else None,
-                representative_sequence_selected=False,
                 notes=f"Unresolved unanchored eukaryotic rDNA segment: {seg_name}",
             )
             resolutions.append(q_rec)
