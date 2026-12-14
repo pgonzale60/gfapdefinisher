@@ -120,7 +120,7 @@ When an assembly arm is interrupted by a subterminal variable-length satellite r
 
 2. **Declared N Gap (BIO-004)**:
    - `finish` declares an N gap sized to the median spanning read length. It copies no read sequence and builds no consensus, so the output holds only unitig sequence and declared N gaps.
-   - The representative repeat sequence for downstream Tandem Repeats Finder (TRF) annotation enters the curated assembly through a reviewed recipe replayed with `curate`, which carries one continuous supported read sequence across the gap.
+   - Array sequence enters the curated assembly only through a reviewed recipe replayed with `curate`, copying one read that is anchored in unique sequence on both sides of the array, i.e. one observed allele. Without such a read the gap stays declared; the anchored flanks carry the observed repeat units that TRF can annotate.
 
 3. **End-State Record**:
    - Once spanning reads at the policy floor connect the distal germline cap, the `end_states.tsv` record is **`end_complete`** (NOT `end_germline_orphan`). It describes the graph state. It is not a cap call: `end_candidates.json` lists the candidate records and calls no end capped.
