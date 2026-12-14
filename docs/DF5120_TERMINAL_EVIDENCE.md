@@ -4,7 +4,7 @@
 
 The accepted DF5120 assembly contains six germline telomere-to-telomere scaffolds, 12 assigned distal caps and 48,227,278 bp. It has ten 200 N joins across two regions. Nine are in chromosome II rDNA and one is at III 5′. A 200 N run marks an uncertain connection with no inferred physical length.
 
-The [DF5120 recipe](../benchmarks/df5120_t2t.json) records reviewed graph paths and read splice coordinates. `finish` builds the graph-based scaffolds. `curate` uses those and the primary and raw GFAs to replay the selected paths and extract the two additional ONT bridges directly from the reads. The prior DF5120 reference supplies chromosome names and orientation. The recipe runs without the historical checkpoint or the accepted FASTA.
+The milestone is a replay of a reviewed recipe. A reviewer chose each cap from the candidate records `finish` lists, and `finish` itself calls no end capped. The [DF5120 recipe](../benchmarks/df5120_t2t.json) records reviewed graph paths and read splice coordinates. `finish` builds the graph-contiguous scaffolds (unitig sequence and declared N gaps only). `curate` uses those and the primary and raw GFAs to replay the selected paths and extract the two additional ONT bridges directly from the reads. The prior DF5120 reference supplies chromosome names and orientation. The recipe runs without the historical checkpoint or the accepted FASTA.
 
 From the repository root with the DF5120 benchmark files staged, run:
 
@@ -17,7 +17,6 @@ uv run gfapdefinisher finish \
   --tiara "$data/tiara_unitigs.txt" \
   --barrnap "$data/barrnap_rdna.gff" \
   --ont-paf "$data/ont_to_utgs.paf" \
-  --ont-reads "$data/ont_spanning_reads.fa.gz" \
   --nominate-super --out-dir "$out/finish"
 
 uv run gfapdefinisher curate \
@@ -29,7 +28,7 @@ uv run gfapdefinisher curate \
   --out "$out/DF5120.fa"
 ```
 
-The expected FASTA SHA-256 is `f6b95df1eebde82009db7026308a4447e5103c3ba0a60dcced8c65d711c7482d`. The command checks every declared exact overlap and both splice anchors for each read bridge, confirms the assigned cap sequence and terminal tract at each end, and checks the gap counts and output checksum before writing the FASTA.
+The expected FASTA SHA-256 is `f6b95df1eebde82009db7026308a4447e5103c3ba0a60dcced8c65d711c7482d`. That checksum and the recipe's `finish` parts (SUPER_1, SUPER_2 and SUPER_3) were recorded against a `finish` that placed rDNA and satellite caps and spliced one ONT read at IV 5′. Since #98 `finish` places none of them, so re-pointing the recipe to reviewed records is tracked in #99 and this replay is expected to fail its cap and checksum checks until then. The command checks every declared exact overlap and both splice anchors for each read bridge, confirms the assigned cap sequence and terminal tract at each end, and checks the gap counts and output checksum before writing the FASTA.
 
 Two internal 200 N gaps in the frozen reference are covered in the automatic `finish` output and in the milestone. I contains the 5,472 bp graph interval, and IV contains the 3,271 bp graph interval. In each case the primary and raw GFA intervals are identical, and the full interval plus its two flanks was verified in both outputs. `finish` builds those sequences from the graph without comparing against the reference FASTA. The frozen internal V gap falls in a shorter graph representation, with no verified replacement for the missing reference interval. The two regions still marked with Ns in the milestone have no verified graph-only fill. [Frozen-reference gap comparison](DF5120_GRAPH_REFINEMENT.md#published-assembly)
 

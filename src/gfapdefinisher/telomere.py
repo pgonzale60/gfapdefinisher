@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from gfapdefinisher.policy import DEFAULT_POLICY
+from gfapdefinisher.policy import DEFAULT_POLICY, Policy
 
 
 @dataclass(slots=True, frozen=True)
@@ -155,3 +155,37 @@ def scan_terminal_tract(
         is_terminal_cap=is_cap,
         motif=motif,
     )
+
+
+def overlap_in_terminal_tract(
+    left_seq: str,
+    right_seq: str,
+    overlap_bp: int,
+    policy: Policy = DEFAULT_POLICY,
+) -> bool:
+    """Whether a dovetail overlap lies inside a terminal telomeric tract of either joined record.
+
+    Joining two records across such an overlap would fuse one tract from two input records, which
+    no single record contains. ``left_seq`` is read outward to the join, ``right_seq`` inward from it.
+    """
+    if overlap_bp <= 0:
+        return False
+    tel = policy.telomere
+    for motif in (tel.motif_forward.value, tel.motif_reverse.value):
+        for seq, is_suffix in ((left_seq, True), (right_seq, False)):
+            call = scan_terminal_tract(
+                seq,
+                motif=motif,
+                terminal_scan_bp=max(tel.terminal_scan_bp.value, overlap_bp),
+                max_terminal_offset_bp=tel.max_terminal_offset_bp.value,
+                max_internal_gap_bp=tel.max_internal_gap_bp.value,
+                min_repeat_count=tel.min_terminal_repeat_count.value,
+                is_suffix=is_suffix,
+            )
+            # The tract may stop short of the overlap by the terminal tolerance (clipped leader, indels).
+            if (
+                call.is_terminal_cap
+                and call.offset_bp + call.tract_length_bp >= overlap_bp - tel.max_terminal_offset_bp.value
+            ):
+                return True
+    return False

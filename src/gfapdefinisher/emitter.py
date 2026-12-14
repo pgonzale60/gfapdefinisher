@@ -70,14 +70,12 @@ class SequenceProvenance(str, Enum):
     HIFI_CORE = "HiFi-core"
     HIFI_GERMLINE = "HiFi-germline"
     HIFI_1X = "HiFi-1x"
-    ONT_DERIVED = "ONT-derived"
     RDNA_CHAINED = "rDNA-chained"
 
     # Lowercase aliases
     hifi_core = "HiFi-core"
     hifi_germline = "HiFi-germline"
     hifi_1x = "HiFi-1x"
-    ont_derived = "ONT-derived"
     rdna_chained = "rDNA-chained"
 
 
@@ -558,50 +556,23 @@ class FastaAgpEmitter:
                 part_num += 1
                 prev_overlap = 0
             elif step.gap_resolution is not None:
-                gap_res = step.gap_resolution
-                rep_seq = getattr(gap_res, "representative_sequence", None)
-                if rep_seq:
-                    chunk_len = len(rep_seq)
-                    seq_parts.append(rep_seq)
-                    obj_beg = current_pos
-                    obj_end = current_pos + chunk_len - 1
-                    current_pos = obj_end + 1
-                    rep_read = getattr(gap_res, "representative_read", None)
-                    read_id = getattr(rep_read, "qname", "ont_bridge") if rep_read else "ont_bridge"
-                    rec = AgpRecord(
-                        object_id=plan.scaffold_id,
-                        object_beg=obj_beg,
-                        object_end=obj_end,
-                        part_number=part_num,
-                        component_type="W",
-                        component_id=read_id,
-                        component_beg=1,
-                        component_end=chunk_len,
-                        orientation="+",
-                        sequence_provenance=SequenceProvenance.ONT_DERIVED,
-                        unpolished=True,
-                    )
-                    rows.append(rec)
-                    part_num += 1
-                    prev_overlap = 0
-                else:
-                    gap_len = self.policy.agp.unknown_gap_bp.value
-                    seq_parts.append("N" * gap_len)
-                    row = AgpGapRow(
-                        object_id=plan.scaffold_id,
-                        object_beg=current_pos,
-                        object_end=current_pos + gap_len - 1,
-                        part_number=part_num,
-                        component_type="U",
-                        gap_length=gap_len,
-                        gap_type="scaffold",
-                        linkage="yes",
-                        linkage_evidence="unbridged",
-                    )
-                    rows.append(row)
-                    current_pos += gap_len
-                    part_num += 1
-                    prev_overlap = 0
+                gap_len = self.policy.agp.unknown_gap_bp.value
+                seq_parts.append("N" * gap_len)
+                row = AgpGapRow(
+                    object_id=plan.scaffold_id,
+                    object_beg=current_pos,
+                    object_end=current_pos + gap_len - 1,
+                    part_number=part_num,
+                    component_type="U",
+                    gap_length=gap_len,
+                    gap_type="scaffold",
+                    linkage="yes",
+                    linkage_evidence="unbridged",
+                )
+                rows.append(row)
+                current_pos += gap_len
+                part_num += 1
+                prev_overlap = 0
             elif step.segment_id:
                 raw_seq = step.sequence
                 if raw_seq is None and step.segment_id in self.sequences:
@@ -899,7 +870,7 @@ def emit_grs_bed(
     """Emit 0-based half-open BED records for eliminated germline-retained sequences (GRS).
 
     Strictly excludes variable repeats and satellite gaps (e.g. gap components 'N', 'U',
-    gap_type == 'repeat', ONT-derived sequences, or SAT_GAP_VARIABLE).
+    gap_type == 'repeat', or SAT_GAP_VARIABLE).
 
     Args:
         agp_records: Assembled scaffold AGP v2.1 records.
@@ -916,12 +887,6 @@ def emit_grs_bed(
         SequenceProvenance.hifi_germline,
         "HiFi-germline",
     }
-    excluded_provs = {
-        SequenceProvenance.ONT_DERIVED,
-        SequenceProvenance.ont_derived,
-        "ONT-derived",
-    }
-
     bed_rows: list[tuple[str, int, int, str, int, str]] = []
 
     for rec in agp_records:
@@ -933,8 +898,6 @@ def emit_grs_bed(
             continue
 
         prov = getattr(rec, "sequence_provenance", None)
-        if prov in excluded_provs:
-            continue
         if prov not in grs_provs:
             continue
 
@@ -1212,9 +1175,7 @@ class ResolutionSummaryMetrics:
     fixed_satellite_gaps: int = 0
     intercalary_grs_bridges: int = 0
     pde_terminal_caps: int = 0
-    subtelomeric_satellite_caps: int = 0
     rdna_cassettes_traversed: int = 0
-    heuristic_caps_closed: int = 0
 
 
 @dataclass(slots=True)
@@ -1234,9 +1195,7 @@ class SequenceSummaryMetrics:
     fixed_satellite_gaps: int = 0
     intercalary_grs_bridges: int = 0
     pde_terminal_caps: int = 0
-    subtelomeric_satellite_caps: int = 0
     rdna_cassettes_traversed: int = 0
-    heuristic_caps_closed: int = 0
 
 
 @dataclass(slots=True)
@@ -1322,13 +1281,8 @@ def compute_break_site_summary(
                 tally.intercalary_grs_bridges += 1
             elif rtype in ("pde_terminal_cap", "ResolutionType.PDE_TERMINAL_CAP"):
                 tally.pde_terminal_caps += 1
-            elif rtype in ("subtelomeric_satellite_cap", "ResolutionType.SUBTELOMERIC_SATELLITE_CAP"):
-                tally.subtelomeric_satellite_caps += 1
             elif rtype in ("rdna_cassette", "ResolutionType.RDNA_CASSETTE"):
                 tally.rdna_cassettes_traversed += 1
-
-            if getattr(rec, "capped_via_heuristic", False) or "heuristic" in str(getattr(rec, "notes", "")).lower():
-                tally.heuristic_caps_closed += 1
         return tally
 
     qualifying_metrics: list[SequenceSummaryMetrics] = []
@@ -1386,9 +1340,7 @@ def compute_break_site_summary(
                 fixed_satellite_gaps=scaf_tally.fixed_satellite_gaps,
                 intercalary_grs_bridges=scaf_tally.intercalary_grs_bridges,
                 pde_terminal_caps=scaf_tally.pde_terminal_caps,
-                subtelomeric_satellite_caps=scaf_tally.subtelomeric_satellite_caps,
                 rdna_cassettes_traversed=scaf_tally.rdna_cassettes_traversed,
-                heuristic_caps_closed=scaf_tally.heuristic_caps_closed,
             )
         )
 
@@ -1448,9 +1400,7 @@ def emit_summary_tsv(
         "fixed_satellite_gaps",
         "intercalary_grs_bridges",
         "pde_terminal_caps",
-        "subtelomeric_satellite_caps",
         "rdna_cassettes_traversed",
-        "heuristic_caps_closed",
     ]
 
     lines = ["\t".join(header)]
@@ -1461,8 +1411,7 @@ def emit_summary_tsv(
             f"{seq.grs_percentage:.2f}\t{seq.break_site_count}\t"
             f"{seq.somatic_allelic_bubbles}\t{seq.variable_satellite_gaps}\t"
             f"{seq.fixed_satellite_gaps}\t{seq.intercalary_grs_bridges}\t"
-            f"{seq.pde_terminal_caps}\t{seq.subtelomeric_satellite_caps}\t"
-            f"{seq.rdna_cassettes_traversed}\t{seq.heuristic_caps_closed}"
+            f"{seq.pde_terminal_caps}\t{seq.rdna_cassettes_traversed}"
         )
 
     # Summary TOTAL row
@@ -1474,8 +1423,7 @@ def emit_summary_tsv(
         f"{summary.total_break_sites}\t"
         f"{res.somatic_allelic_bubbles}\t{res.variable_satellite_gaps}\t"
         f"{res.fixed_satellite_gaps}\t{res.intercalary_grs_bridges}\t"
-        f"{res.pde_terminal_caps}\t{res.subtelomeric_satellite_caps}\t"
-        f"{res.rdna_cassettes_traversed}\t{res.heuristic_caps_closed}"
+        f"{res.pde_terminal_caps}\t{res.rdna_cassettes_traversed}"
     )
 
     with open(target, "w", encoding="utf-8") as f:
@@ -1509,15 +1457,13 @@ def format_summary_table(summary: BreakSiteGenomeSummary) -> str:
     table_lines.append(sep)
 
     res = summary.resolution_summary
-    table_lines.append("Resolved Complexities (Quirks):")
+    table_lines.append("Graph features recorded in the scaffolds:")
     table_lines.append(f"  - Somatic allelic bubbles popped:        {res.somatic_allelic_bubbles:>5}")
     table_lines.append(f"  - Variable-size satellite gaps:          {res.variable_satellite_gaps:>5}")
     table_lines.append(f"  - Fixed-size satellite gaps:             {res.fixed_satellite_gaps:>5}")
     table_lines.append(f"  - Intercalary GRS bridges:               {res.intercalary_grs_bridges:>5}")
-    table_lines.append(f"  - PDE terminal caps stitched:            {res.pde_terminal_caps:>5}")
-    table_lines.append(f"  - Subtelomeric satellite caps:           {res.subtelomeric_satellite_caps:>5}")
+    table_lines.append(f"  - PDE junction continuations:            {res.pde_terminal_caps:>5}")
     table_lines.append(f"  - rDNA cassettes traversed:              {res.rdna_cassettes_traversed:>5}")
-    table_lines.append(f"  - Heuristic repeat port closures:        {res.heuristic_caps_closed:>5}")
     table_lines.append(sep)
 
     return "\n".join(table_lines)
@@ -1552,9 +1498,7 @@ def parse_summary_tsv(file: Path | str) -> tuple[list[dict[str, Any]], dict[str,
             "fixed_satellite_gaps": int(row.get("fixed_satellite_gaps", 0)),
             "intercalary_grs_bridges": int(row.get("intercalary_grs_bridges", 0)),
             "pde_terminal_caps": int(row.get("pde_terminal_caps", 0)),
-            "subtelomeric_satellite_caps": int(row.get("subtelomeric_satellite_caps", 0)),
             "rdna_cassettes_traversed": int(row.get("rdna_cassettes_traversed", 0)),
-            "heuristic_caps_closed": int(row.get("heuristic_caps_closed", 0)),
         }
         if typed_row["sequence_id"] == "TOTAL":
             total_row = typed_row

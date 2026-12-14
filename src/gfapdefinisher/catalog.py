@@ -1,7 +1,8 @@
 """Chromosome-end uncertainty catalog.
 
 For every chromosome end, separate what the graph and reads establish from what
-`finish` chose heuristically:
+`finish` placed in the scaffold. Nothing here calls an end capped, complete or resolved:
+the catalog lists the as-found terminal record and every candidate record with its evidence.
 
 - **Certain part**: components from the core outward while each join is a graph
   overlap or read-supplied sequence.
@@ -10,7 +11,7 @@ For every chromosome end, separate what the graph and reads establish from what
   (the somatic end; any germline extension is absent from the graph).
 - **Candidate endings**: orphan telomeric caps linked to the horizon by graph
   reachability, spanning reads, the tip satellite k-mer, or rDNA content. Caps that
-  another end reaches through certain joins are resolved occurrences and link no end.
+  another end reaches through certain joins are occurrences already placed and link no end.
 - **Ambiguity groups**: connected components of ends and the unitigs they share.
   Two or more ends in one group admit a fusion interpretation from sequence alone.
 """
@@ -32,21 +33,44 @@ from gfapdefinisher.graph import BidirectedGraph
 from gfapdefinisher.models import SegmentPort, Strand
 from gfapdefinisher.policy import DEFAULT_POLICY, Policy
 from gfapdefinisher.resolver import (
-    SATELLITE_MIN_TIP_REPEATS,
     OntBridgingEngine,
     PafHit,
     SpanningRead,
     _port_boundary_slack,
     parse_paf_hits,
     reverse_complement,
-    tip_satellite_kmer,
 )
 
 CHROMOSOME_PREFIX = "SUPER_"
 
 
+def tip_satellite_kmer(oriented_seq: str, window: int, policy: Policy = DEFAULT_POLICY) -> tuple[str, int] | None:
+    """Return the dominant non-telomeric k-mer in the outward tip of an oriented sequence.
+
+    The tip is the last ``window`` bases. Returns ``(kmer, count)`` when the most
+    frequent k-mer recurs at least ``ont.satellite_label_min_repeats`` times and is not a
+    canonical telomeric repeat; otherwise ``None``. The result labels candidates; it never
+    selects or caps an end.
+    """
+    if len(oriented_seq) < window:
+        return None
+    kmer_bp = policy.ont.satellite_label_kmer_bp.value
+    tip = oriented_seq[-window:]
+    kmers = Counter(tip[i : i + kmer_bp] for i in range(len(tip) - kmer_bp + 1))
+    if not kmers:
+        return None
+    top_kmer, top_cnt = kmers.most_common(1)[0]
+    if top_cnt < policy.ont.satellite_label_min_repeats.value:
+        return None
+    if policy.telomere.motif_forward.value in top_kmer or policy.telomere.motif_reverse.value in top_kmer:
+        return None
+    return top_kmer, top_cnt
+
+
 class EndCategory(StrEnum):
-    RESOLVED = "resolved"
+    """Structure of an end's as-found walk. It describes the evidence and calls nothing capped."""
+
+    TERMINAL = "terminal_tract"
     BOUNDED = "bounded"
     SHARED = "shared"
     OPEN = "open"
@@ -313,7 +337,7 @@ class EndCatalogEntry:
     candidates: list[CandidateEnding] = field(default_factory=list)
     block_unitigs: tuple[str, ...] = ()
     group_id: str | None = None
-    category: EndCategory = EndCategory.RESOLVED
+    category: EndCategory = EndCategory.TERMINAL
 
     @property
     def end_id(self) -> str:
@@ -658,7 +682,10 @@ def build_end_catalog(
                     continue
                 if graph.degree(SegmentPort(name, Strand.FORWARD)) or graph.degree(SegmentPort(name, Strand.REVERSE)):
                     continue
-                if seg.sequence.count(kmer) + seg.sequence.count(rc_kmer) >= SATELLITE_MIN_TIP_REPEATS:
+                if (
+                    seg.sequence.count(kmer) + seg.sequence.count(rc_kmer)
+                    >= policy.ont.satellite_label_min_repeats.value
+                ):
                     block.add(name)
 
         if entry.horizon_reason == HorizonReason.RDNA:
@@ -970,7 +997,7 @@ def emit_end_catalog(entries: Sequence[EndCatalogEntry], groups: Sequence[Ambigu
             )
 
 
-CANDIDATES_VERSION = 1
+CANDIDATES_VERSION = 2
 CANDIDATES_FILE = "end_candidates.json"
 _EVIDENCE_TYPE = {
     "graph": "graph",
@@ -1050,6 +1077,65 @@ def _horizon_span(entry: EndCatalogEntry, agp_records: Sequence[Any]) -> dict[st
     return {"object_id": rec.object_id, "start": rec.object_beg, "end": rec.object_end, "orientation": rec.orientation}
 
 
+def _depth_class(ratio: float | None, policy: Policy) -> str | None:
+    """Depth-ratio label of a record: an attribute of the candidate, never a decision to cap."""
+    if ratio is None:
+        return None
+    stoich = policy.stoichiometry
+    if ratio >= stoich.min_stem_core_ratio.value:
+        return "core"
+    if stoich.min_germline_depth_ratio.value <= ratio <= stoich.max_germline_depth_ratio.value:
+        return "germline_like"
+    return "indeterminate"
+
+
+def _record_json(
+    port: str,
+    graph: BidirectedGraph,
+    ledger_map: Mapping[str, Any],
+    core_coverage: float,
+    policy: Policy,
+) -> dict[str, Any]:
+    """Observed attributes of one oriented unitig record at its outward end.
+
+    ``tract.start``/``end`` are zero-based half-open on the forward record sequence.
+    """
+    name, strand = port[:-1], port[-1]
+    seg = graph.segments[name]
+    ev = ledger_map.get(port)
+    tract: dict[str, Any] | None = None
+    if ev is not None and ev.telomere_tract_bp:
+        offset = ev.telomere_offset_bp or 0
+        end_o = seg.length - offset
+        start_o = end_o - ev.telomere_tract_bp
+        start, end = (start_o, end_o) if strand == "+" else (seg.length - end_o, seg.length - start_o)
+        tract = {
+            "repeats": max(ev.telomere_fwd_count, ev.telomere_rev_count),
+            "bp": ev.telomere_tract_bp,
+            "offset_bp": offset,
+            "start": start,
+            "end": end,
+            "terminal": ev.has_terminal_telomere,
+        }
+    ratio = seg.depth / core_coverage if core_coverage > 0 and seg.depth else None
+    labels: list[str] = []
+    if any(getattr(ledger_map.get(f"{name}{s}"), "rdna_hit_count", 0) > 0 for s in "+-"):
+        labels.append("rdna")
+    if tip_satellite_kmer(_oriented_sequence(graph, port), policy.ont.min_anchor_bp.value * 2, policy) is not None:
+        labels.append("satellite")
+    return {
+        "record": name,
+        "strand": strand,
+        "length": seg.length,
+        "tract": tract,
+        "depth": seg.depth,
+        "depth_ratio": ratio,
+        "depth_class": _depth_class(ratio, policy),
+        "graph_links": [n.to_symbol() for n in graph.neighbors(_port(port))],
+        "labels": labels,
+    }
+
+
 def _span_json(support: SpanningSupport) -> dict[str, Any]:
     return {
         "molecule_id": support.molecule_id,
@@ -1087,20 +1173,27 @@ def build_end_candidates(
     agp_records: Sequence[Any],
     end_evidence: PhasedEndEvidence | None,
     sources: Mapping[str, Any],
+    *,
+    graph: BidirectedGraph,
+    ledger_map: Mapping[str, Any],
+    core_coverage: float,
+    policy: Policy = DEFAULT_POLICY,
 ) -> dict[str, Any]:
-    """Machine-readable graph proposals anchored to the named chromosome ends.
+    """Per-end candidate records anchored to the named chromosome ends.
 
-    Every competing candidate is kept. ``status`` says whether the data separate it
+    Every end lists the terminal record it was found with (``as_found``) and every competing
+    candidate record, each with its observed attributes: coordinates, strand, tract repeats, depth
+    ratio, graph links, satellite and rDNA labels, and spanning and anchor read counts. No record is
+    called capped, complete or resolved. ``status`` says only whether the data separate a candidate
     from its rivals; ``family`` support never does.
     """
-    open_entries = [e for e in entries if e.horizon_reason is not None]
-    pairs = [(e, c) for e in open_entries for c in e.candidates]
+    pairs = [(e, c) for e in entries for c in e.candidates]
     status, rivals = _assess(pairs)
     placements = end_evidence.consensus_placements if end_evidence is not None else ()
     raw_clusters = {pl.cluster_id for pl in placements if pl.source == "raw"}
 
     ends: list[dict[str, Any]] = []
-    for entry in open_entries:
+    for entry in entries:
         candidates: list[dict[str, Any]] = []
         for cand in entry.candidates:
             cid = _candidate_id(entry, cand)
@@ -1108,6 +1201,9 @@ def build_end_candidates(
                 {
                     "candidate_id": cid,
                     "distal_port": cand.port,
+                    "record": _record_json(cand.port, graph, ledger_map, core_coverage, policy),
+                    "spanning_reads": len(cand.spanning),
+                    "anchor_reads": len(cand.anchor_molecule_ids),
                     "status": status[cid],
                     "competing_candidate_ids": rivals[cid],
                     "physical_support": bool(cand.spanning or cand.anchor_molecule_ids or cand.paths),
@@ -1145,6 +1241,8 @@ def build_end_candidates(
             "object_id": entry.object_id,
             "side": entry.side,
             "category": entry.category.value,
+            "as_found": _record_json(entry.horizon_port, graph, ledger_map, core_coverage, policy)
+            | {"reads_at_horizon": entry.reads_at_horizon},
             "horizon": {
                 "port": entry.horizon_port,
                 "reason": entry.horizon_reason.value if entry.horizon_reason else None,

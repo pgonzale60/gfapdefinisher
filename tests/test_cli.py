@@ -12,6 +12,7 @@ from gfapdefinisher.annotations import load_tiara
 from gfapdefinisher.cli import main
 from gfapdefinisher.emitter import DEFAULT_AGP_POLICY, SequenceProvenance, parse_agp, parse_summary_tsv
 from gfapdefinisher.graph import load_gfa
+from gfapdefinisher.models import SegmentPort, Strand
 from gfapdefinisher.policy import DEFAULT_POLICY
 from gfapdefinisher.resolutions import (
     EndState,
@@ -20,6 +21,7 @@ from gfapdefinisher.resolutions import (
     parse_junctions_tsv,
     parse_resolutions_tsv,
 )
+from gfapdefinisher.resolver import reverse_complement
 
 
 def _make_paf_line(
@@ -171,7 +173,7 @@ def test_finish_subcommand_synthetic_and_non_empty_tsvs(tmp_path: Path):
 
 
 def test_finish_subcommand_with_ont_paf_bridging(tmp_path: Path):
-    """Verify finish subcommand resolves variable satellite gap with ONT PAF and slices reads."""
+    """Verify finish declares a variable satellite gap from ONT PAF spanning reads as an N gap."""
     gfa_path = tmp_path / "test.gfa"
     _build_synthetic_gfa(gfa_path)
     out_dir = tmp_path / "finish_ont_out"
@@ -191,20 +193,6 @@ def test_finish_subcommand_with_ont_paf_bridging(tmp_path: Path):
     ]
     paf_path.write_text("\n".join(paf_lines) + "\n", encoding="utf-8")
 
-    # Synthetic FASTA with read sequences for BIO-004 slicing
-    fasta_path = tmp_path / "reads.fa"
-    gap_seq = "ACGT" * 375  # 1500 bp
-    read1_seq = ("A" * 2500) + gap_seq + ("T" * 16000)
-    fasta_lines = [
-        ">read_1 sample ont read 1",
-        read1_seq,
-        ">read_2 sample ont read 2",
-        read1_seq,
-        ">read_3 sample ont read 3",
-        ("A" * 2500) + ("ACGT" * 400) + ("T" * 15900),
-    ]
-    fasta_path.write_text("\n".join(fasta_lines) + "\n", encoding="utf-8")
-
     exit_code = main(
         [
             "finish",
@@ -214,8 +202,6 @@ def test_finish_subcommand_with_ont_paf_bridging(tmp_path: Path):
             str(out_dir),
             "--ont-paf",
             str(paf_path),
-            "--ont-reads",
-            str(fasta_path),
         ]
     )
     assert exit_code == 0
@@ -238,9 +224,19 @@ def test_finish_subcommand_with_ont_paf_bridging(tmp_path: Path):
     assert len(sat_res) >= 1
     bridged_res = sat_res[0]
     assert bridged_res.spanning_read_count == 3
-    assert bridged_res.representative_sequence_selected is True
     assert bridged_res.agp_linkage_evidence == "ont-spanning"
     assert bridged_res.length_median_bp == 1500
+
+    # The bridged gap is a declared N gap; no read base enters the scaffold.
+    agp_rows = [
+        line.split("\t")
+        for line in (out_dir / "scaffolds.agp").read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert [row for row in agp_rows if row[4] in {"N", "U"} and row[5] == "1500"]
+    fasta = (out_dir / "scaffolds.fasta").read_text(encoding="utf-8")
+    assert "N" * 1500 in fasta
+    assert "ACGT" * 100 not in fasta
 
 
 def test_finish_subcommand_with_annotations_and_window(tmp_path: Path):
@@ -284,58 +280,6 @@ def test_finish_subcommand_with_annotations_and_window(tmp_path: Path):
     ledger_text = ledger_file.read_text(encoding="utf-8")
     assert "chr_som" in ledger_text
     assert "18S_rRNA" in ledger_text or "chr_stem" in ledger_text
-
-
-def test_finish_subcommand_with_fastq_reads(tmp_path: Path):
-    """Verify finish subcommand supports FASTQ-formatted reads with quality headers."""
-    gfa_path = tmp_path / "test.gfa"
-    _build_synthetic_gfa(gfa_path)
-    out_dir = tmp_path / "finish_fastq_out"
-
-    paf_path = tmp_path / "spanning.paf"
-    paf_lines = [
-        _make_paf_line("fq_read1", 20000, 1000, 2500, "+", "chr_grs", 30000, 28500, 30000),
-        _make_paf_line("fq_read1", 20000, 4000, 5500, "+", "orphan_cap", 10000, 0, 1500),
-        _make_paf_line("fq_read2", 20000, 1000, 2500, "+", "chr_grs", 30000, 28500, 30000),
-        _make_paf_line("fq_read2", 20000, 4000, 5500, "+", "orphan_cap", 10000, 0, 1500),
-    ]
-    paf_path.write_text("\n".join(paf_lines) + "\n", encoding="utf-8")
-
-    fastq_path = tmp_path / "reads.fq"
-    gap_seq = "ACGT" * 375
-    read_seq = ("A" * 2500) + gap_seq + ("T" * 16000)
-    qual_seq = "I" * len(read_seq)
-    fastq_lines = [
-        "@fq_read1 sample fastq read 1",
-        read_seq,
-        "+",
-        qual_seq,
-        "@fq_read2 sample fastq read 2",
-        read_seq,
-        "+",
-        qual_seq,
-    ]
-    fastq_path.write_text("\n".join(fastq_lines) + "\n", encoding="utf-8")
-
-    exit_code = main(
-        [
-            "finish",
-            "--gfa",
-            str(gfa_path),
-            "--out-dir",
-            str(out_dir),
-            "--ont-paf",
-            str(paf_path),
-            "--ont-reads",
-            str(fastq_path),
-        ]
-    )
-    assert exit_code == 0
-    resolutions_file = out_dir / "resolutions.tsv"
-    res_recs = parse_resolutions_tsv(resolutions_file)
-    sat_res = [q for q in res_recs if q.resolution_type == ResolutionType.SAT_GAP_VARIABLE]
-    assert len(sat_res) >= 1
-    assert sat_res[0].representative_sequence_selected is True
 
 
 def test_finish_subcommand_emits_fasta_and_agp_by_default(tmp_path: Path):
@@ -492,7 +436,6 @@ def test_finish_subcommand_rdna_cassette_wiring(tmp_path: Path):
 def test_build_scaffolds_stitches_pde_germline_caps():
     """Verify build_scaffolds stitches multi-unitig PDE germline cap chains with exact dovetails."""
     from gfapdefinisher.cli import build_scaffolds
-    from gfapdefinisher.emitter import SequenceProvenance
     from gfapdefinisher.graph import BidirectedGraph, SegmentPort, Strand
     from gfapdefinisher.ledger import EndEvidence
     from gfapdefinisher.resolutions import JunctionClass, JunctionRecord
@@ -554,7 +497,6 @@ def test_build_scaffolds_stitches_pde_germline_caps():
         end_states=[],
         resolutions=[],
         gap_resolutions=[],
-        dropout_resolutions=[],
         rdna_resolutions=[],
         junctions=[junction],
     )
@@ -577,7 +519,6 @@ def test_build_scaffolds_stitches_pde_germline_caps():
 def test_build_scaffolds_stitches_intercalary_grs_bridges():
     """Verify build_scaffolds chains stems connected by intercalary GRS bridges and adds terminal caps."""
     from gfapdefinisher.cli import build_scaffolds
-    from gfapdefinisher.emitter import SequenceProvenance
     from gfapdefinisher.graph import BidirectedGraph, SegmentPort, Strand
     from gfapdefinisher.ledger import EndEvidence
     from gfapdefinisher.resolutions import JunctionClass, JunctionRecord
@@ -668,7 +609,6 @@ def test_build_scaffolds_stitches_intercalary_grs_bridges():
         end_states=[],
         resolutions=[],
         gap_resolutions=[],
-        dropout_resolutions=[],
         rdna_resolutions=[],
         junctions=junctions,
     )
@@ -749,9 +689,8 @@ def test_build_scaffolds_keeps_overlap_on_its_intended_unitig(overlap: int):
 
 
 def test_build_scaffolds_stitches_5p_ont_satellite_gap():
-    """Verify build_scaffolds prepends inverted right cap and reverse-complemented ONT bridge for 5p gaps."""
+    """Verify build_scaffolds prepends the inverted right cap behind a declared N gap for 5p gaps."""
     from gfapdefinisher.cli import build_scaffolds
-    from gfapdefinisher.emitter import SequenceProvenance
     from gfapdefinisher.graph import BidirectedGraph
     from gfapdefinisher.resolutions import EndState, EndStateRecord, ResolutionRecord, ResolutionType
     from gfapdefinisher.resolver import PafHit, SatelliteGapResolution, SpanningRead
@@ -790,6 +729,8 @@ def test_build_scaffolds_stitches_5p_ont_satellite_gap():
         resolution_type=ResolutionType.SAT_GAP_VARIABLE,
         left_anchor_port="chr_stem+",
         right_anchor_port="cap_5p+",
+        agp_linkage_evidence="ont-spanning",
+        length_median_bp=1000,
     )
     erec = EndStateRecord(
         feature_id="end_complete:chr_stem:5p",
@@ -804,8 +745,6 @@ def test_build_scaffolds_stitches_5p_ont_satellite_gap():
         resolution_record=qrec,
         end_state_record=erec,
         spanning_reads=[span_read],
-        representative_read=span_read,
-        representative_sequence="T" * 1000,
     )
 
     scaffolds, agp_recs = build_scaffolds(
@@ -814,19 +753,18 @@ def test_build_scaffolds_stitches_5p_ont_satellite_gap():
         end_states=[],
         resolutions=[],
         gap_resolutions=[gap_res],
-        dropout_resolutions=[],
         rdna_resolutions=[],
         junctions=[],
     )
 
     assert "chr_stem" in scaffolds
-    # cap_5p (5000 bp) + bridge (1000 bp) + chr_stem (20000 bp) = 26000 bp
+    # cap_5p (5000 bp) + N gap (1000 bp, the spanning-read median) + chr_stem (20000 bp) = 26000 bp
     assert len(scaffolds["chr_stem"]) == 26000
 
     # cap_5p+ inverted is cap_5p-, so reverse complement of C*5000 is G*5000
     assert scaffolds["chr_stem"][:5000] == "G" * 5000
-    # Bridge is reverse complement of T*1000 -> A*1000
-    assert scaffolds["chr_stem"][5000:6000] == "A" * 1000
+    # The bridge is declared as N; no read base is copied
+    assert scaffolds["chr_stem"][5000:6000] == "N" * 1000
     # chr_stem is A*20000
     assert scaffolds["chr_stem"][6000:] == "A" * 20000
 
@@ -837,10 +775,9 @@ def test_build_scaffolds_stitches_5p_ont_satellite_gap():
     assert stem_agp[0].sequence_provenance == SequenceProvenance.HIFI_GERMLINE
     assert stem_agp[0].unpolished is False
 
-    assert stem_agp[1].component_id == "ont_span_5p_001"
-    assert stem_agp[1].orientation == "-"
-    assert stem_agp[1].sequence_provenance == SequenceProvenance.ONT_DERIVED
-    assert stem_agp[1].unpolished is True
+    assert stem_agp[1].component_type == "N"
+    assert (stem_agp[1].object_beg, stem_agp[1].object_end) == (5001, 6000)
+    assert stem_agp[1].linkage_evidence == "ont-spanning"
 
     assert stem_agp[2].component_id == "chr_stem"
     assert stem_agp[2].orientation == "+"
@@ -850,180 +787,57 @@ def test_build_scaffolds_stitches_5p_ont_satellite_gap():
 
 @pytest.mark.bio
 @pytest.mark.benchmark
-def test_benchmark_df5120_finish_scaffolds_and_telomeres(tmp_path: Path):
-    """Verify end-to-end finish CLI execution on DF5120 benchmark dataset and T2T scaffold telomeres."""
+def test_benchmark_df5120_finish_emits_only_graph_sequence_and_n_gaps(tmp_path: Path):
+    """Every base of every DF5120 scaffold is a verbatim unitig slice or a declared N gap."""
     benchmark_dir = Path("data/benchmark/DF5120")
-    if not benchmark_dir.exists():
-        pytest.skip(f"Benchmark DF5120 dataset not present in {benchmark_dir}")
+    inputs = {
+        "--gfa": benchmark_dir / "asm.p_utg.gfa.gz",
+        "--tiara": benchmark_dir / "tiara_unitigs.txt",
+        "--barrnap": benchmark_dir / "barrnap_rdna.gff",
+        "--ont-paf": benchmark_dir / "ont_to_utgs.paf",
+    }
+    if not all(p.exists() for p in inputs.values()):
+        pytest.skip(f"DF5120 benchmark inputs missing in {benchmark_dir}")
 
-    gfa_candidates = [
-        benchmark_dir / "asm.p_utg.gfa.gz",
-        benchmark_dir / "asm.p_utg.gfa",
-    ]
-    gfa_path = next((p for p in gfa_candidates if p.exists()), None)
-    if gfa_path is None:
-        pytest.skip(f"GFA file missing in {benchmark_dir}")
-
-    tiara_path = benchmark_dir / "tiara_unitigs.txt"
-    tidk_path = benchmark_dir / "tidk_telomeres_telomeric_repeat_windows.tsv"
-    barrnap_path = benchmark_dir / "barrnap_rdna.gff"
-    compleasm_path = benchmark_dir / "compleasm_unitigs_full_table.tsv"
-    ont_paf_candidates = [
-        benchmark_dir / "ont_to_utgs.paf",
-        Path("tests/data/df5120_ont_slice.paf.gz"),
-    ]
-    ont_paf_path = next((p for p in ont_paf_candidates if p.exists()), None)
-
-    if not (
-        tiara_path.exists()
-        and tidk_path.exists()
-        and barrnap_path.exists()
-        and compleasm_path.exists()
-        and ont_paf_path is not None
-        and ont_paf_path.exists()
-    ):
-        pytest.skip(f"Benchmark annotation/PAF files missing in {benchmark_dir}")
-
-    # Step 1: Run finish WITHOUT ONT PAF to verify rDNA heuristic capping and 2-hop Chr X walking
-    out_dir_no_ont = tmp_path / "df5120_finish_no_ont"
-    exit_code_no_ont = main(
-        [
-            "finish",
-            "--gfa",
-            str(gfa_path),
-            "--tiara",
-            str(tiara_path),
-            "--barrnap",
-            str(barrnap_path),
-            "--out-dir",
-            str(out_dir_no_ont),
-        ]
-    )
-    assert exit_code_no_ont == 0
-    fasta_no_ont = Fasta(str(out_dir_no_ont / "scaffolds.fasta"))
-
-    # utg000013l (Chr II) reaches bilateral T2T via rDNA heuristic capping:
-    seq13_no_ont = str(fasta_no_ont["utg000013l"])
-    assert seq13_no_ont[:3000].count("GCCTAA") > 100
-    assert seq13_no_ont[-3000:].count("TTAGGC") > 100
-
-    # utg000027l (Chr X) forms full 9.26 Mb scaffold via 2-hop allelic bubble walking:
-    seq27_no_ont = str(fasta_no_ont["utg000027l"])
-    assert len(seq27_no_ont) == 9256729
-    assert seq27_no_ont[:3000].count("GCCTAA") > 100
-    assert seq27_no_ont[-3000:].count("TTAGGC") > 100
-    assert "utg000016l" not in fasta_no_ont
-
-    # Step 2: Run finish WITH ONT PAF and reads to verify full bilateral T2T across all 6 chromosomes
     out_dir = tmp_path / "df5120_finish"
-    ont_reads_candidates = [
-        benchmark_dir / "ont_spanning_reads.fa.gz",
-        Path("tests/data/df5120_ont_slice.fa.gz"),
-    ]
-    ont_reads_path = next((p for p in ont_reads_candidates if p.exists()), None)
-    finish_args = [
-        "finish",
-        "--gfa",
-        str(gfa_path),
-        "--tiara",
-        str(tiara_path),
-        "--barrnap",
-        str(barrnap_path),
-        "--ont-paf",
-        str(ont_paf_path),
-        "--out-dir",
-        str(out_dir),
-    ]
-    if ont_reads_path is not None and ont_reads_path.exists():
-        finish_args.extend(["--ont-reads", str(ont_reads_path)])
+    args = ["finish", "--out-dir", str(out_dir)]
+    for flag, path in inputs.items():
+        args += [flag, str(path)]
+    assert main(args) == 0
 
-    exit_code = main(finish_args)
-    assert exit_code == 0
+    # The graph features the scaffolds carry are recorded; nothing is capped by a heuristic.
+    assert len(parse_junctions_tsv(out_dir / "junctions.tsv")) == 13
+    res_types = {r.resolution_type for r in parse_resolutions_tsv(out_dir / "resolutions.tsv")}
+    assert {
+        ResolutionType.SOMATIC_ALLELIC_BUBBLE,
+        ResolutionType.INTERCALARY_GRS_BRIDGE,
+        ResolutionType.PDE_TERMINAL_CAP,
+        ResolutionType.RDNA_CASSETTE,
+        ResolutionType.SAT_GAP_VARIABLE,
+    } <= res_types
 
-    # 1. junctions.tsv has 13 rows
-    junctions = parse_junctions_tsv(out_dir / "junctions.tsv")
-    assert len(junctions) == 13
-
-    # 2. resolutions.tsv has all 6 required resolution types
-    assert not (out_dir / "quirks.tsv").exists()
-    resolutions = parse_resolutions_tsv(out_dir / "resolutions.tsv")
-    assert len(resolutions) >= 6
-    res_types = {r.resolution_type for r in resolutions}
-    assert ResolutionType.SOMATIC_ALLELIC_BUBBLE in res_types
-    assert ResolutionType.INTERCALARY_GRS_BRIDGE in res_types
-    assert ResolutionType.PDE_TERMINAL_CAP in res_types
-    assert ResolutionType.SUBTELOMERIC_SATELLITE_CAP in res_types
-    assert ResolutionType.RDNA_CASSETTE in res_types
-
-    # 3. utg000009l is fully resolved in end_states.tsv
-    end_states = parse_end_states_tsv(out_dir / "end_states.tsv")
-    utg9_feature_ids = {e.feature_id for e in end_states if e.chrom == "utg000009l"}
-    assert "end_complete:utg000009l:3p" in utg9_feature_ids
-    if ont_paf_path is not None and ont_paf_path.exists():
-        assert ResolutionType.SAT_GAP_VARIABLE in res_types
-        assert "end_complete:utg000009l:5p" in utg9_feature_ids
-
-    # Verify scaffolds.agp contains the ONT-derived component for utg000009l:5p
-    agp_records = parse_agp(out_dir / "scaffolds.agp")
-    utg9_agp = [r for r in agp_records if r.object_id == "utg000009l"]
-    if ont_paf_path is not None and ont_paf_path.exists() and ont_reads_path is not None and ont_reads_path.exists():
-        ont_comps = [r for r in utg9_agp if getattr(r, "component_id", None) == "e59ed077-450e-4e48-ab71-19a19d3490b9"]
-        assert len(ont_comps) == 1
-        assert ont_comps[0].sequence_provenance == SequenceProvenance.ONT_DERIVED
-        assert ont_comps[0].unpolished is True
-    else:
-        assert any(r.component_type in ("N", "U") for r in utg9_agp)
-
-    # 4. In scaffolds.fasta - ALL 6 chromosomes achieve bilateral T2T (>100 GCCTAA 5', >100 TTAGGC 3')
+    graph = load_gfa(inputs["--gfa"], load_sequences=True)
     fasta = Fasta(str(out_dir / "scaffolds.fasta"))
-
-    # Chr I (utg000001l, len ~7.8 Mb): bilateral T2T within 1% length envelope
-    seq1 = str(fasta["utg000001l"])
-    assert 0.99 * 7826949 <= len(seq1) <= 1.01 * 7826949
-    assert seq1[:3000].count("GCCTAA") >= 260
-    assert seq1[-3000:].count("TTAGGC") >= 230
-
-    # Chr II (utg000013l, len ~8.5 Mb): bilateral T2T with 5p rDNA cap utg000053l+ within 1% envelope
-    seq13 = str(fasta["utg000013l"])
-    assert 0.99 * 8566588 <= len(seq13) <= 1.01 * 8566588
-    assert seq13[:3000].count("GCCTAA") >= 350
-    assert seq13[-3000:].count("TTAGGC") >= 150
-
-    # Chr III (utg000002l, len ~7.2 Mb): bilateral T2T with 5p satellite cap utg000150l+ within 1% envelope
-    seq2 = str(fasta["utg000002l"])
-    assert 0.99 * 7187254 <= len(seq2) <= 1.01 * 7187254
-    assert seq2[:3000].count("GCCTAA") >= 150
-    assert seq2[-3000:].count("TTAGGC") >= 200
-    assert "utg000083l" not in fasta
-
-    # Chr IV (utg000004l, len ~7.0 Mb): bilateral T2T within 1% envelope
-    seq4 = str(fasta["utg000004l"])
-    assert 0.99 * 6999772 <= len(seq4) <= 1.01 * 6999772
-    assert seq4[:3000].count("GCCTAA") >= 200
-    assert seq4[-3000:].count("TTAGGC") >= 200
-
-    # Chr V (utg000009l): bilateral T2T with 5p ONT gap cap utg000217l+
-    seq9 = str(fasta["utg000009l"])
-    if ont_paf_path is not None and ont_paf_path.exists():
-        assert seq9[:3000].count("GCCTAA") >= 400
-    assert seq9[-3000:].count("TTAGGC") >= 200
-
-    # Chr X (utg000027l, len ~9.3 Mb): bilateral T2T across full allelic bubble walk within 1% envelope
-    seq27 = str(fasta["utg000027l"])
-    assert 0.99 * 9256729 <= len(seq27) <= 1.01 * 9256729
-    assert seq27[:3000].count("GCCTAA") >= 300
-    assert seq27[-3000:].count("TTAGGC") >= 150
-    assert "utg000016l" not in fasta
-
-    # Verify no non-contaminant 45S rDNA unitigs float in scaffolds.fasta
-    for rdna_u in ["utg000098l", "utg000053l", "utg000020l", "utg000082l"]:
-        assert rdna_u not in fasta
+    checked = 0
+    for row in parse_agp(out_dir / "scaffolds.agp"):
+        scaffold = str(fasta[row.object_id])
+        span = scaffold[row.object_beg - 1 : row.object_end]
+        if row.component_type == "W":
+            assert row.sequence_provenance != "ONT-derived"
+            unitig = graph.segments[str(row.component_id)].sequence
+            assert unitig is not None
+            piece = unitig[row.component_beg - 1 : row.component_end]
+            assert span == (piece if row.orientation == "+" else reverse_complement(piece))
+            checked += 1
+        else:
+            assert set(span) == {"N"}
+    assert checked > 0
 
 
 @pytest.mark.bio
 @pytest.mark.benchmark
 def test_benchmark_df5120_end_catalog(tmp_path: Path):
-    """DF5120 ends with unresolved joins or core-unitig telomeres carry a horizon and their endings."""
+    """DF5120 ends without a germline telomere tract carry a horizon and candidate endings."""
     data = Path("data/benchmark/DF5120")
     inputs = {
         "--gfa": data / "asm.p_utg.gfa.gz",
@@ -1041,11 +855,15 @@ def test_benchmark_df5120_end_catalog(tmp_path: Path):
     with (tmp_path / "end_catalog.tsv").open() as fh:
         rows = {r["end_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
     assert len(rows) == 12
-    horizons = {k: (r["horizon_port"], r["horizon_reason"]) for k, r in rows.items() if r["category"] != "resolved"}
+    assert {r["category"] for r in rows.values()} <= {"terminal_tract", "bounded", "shared", "open"}
+    horizons = {
+        k: (r["horizon_port"], r["horizon_reason"]) for k, r in rows.items() if r["category"] != "terminal_tract"
+    }
+    # finish places no satellite or rDNA cap: the satellite end now stops where its unitig stops
     assert horizons == {
         "SUPER_2:5p": ("utg000207l-", "rdna"),
         "SUPER_3:3p": ("utg000009l+", "core_telomere"),
-        "SUPER_5:5p": ("utg000103l+", "satellite"),
+        "SUPER_5:5p": ("utg000103l+", "no_telomere"),
         "SUPER_6:5p": ("utg000004l-", "core_telomere"),
     }
     endings = {k: {c.split("[")[0] for c in rows[k]["candidate_endings"].split(";")} for k in horizons}
@@ -1361,3 +1179,35 @@ def test_finish_subcommand_custom_bed_and_summary_paths(tmp_path: Path):
     assert not (out_dir / "GRS.bed").exists()
     assert not (out_dir / "telomeres.bed").exists()
     assert not (out_dir / "summary.tsv").exists()
+
+
+def _germline_chain_graph(overlap_in_tract: bool):
+    """Germline stub g -> mid -> cap, where cap ends in a telomere tract and mid joins cap by a dovetail."""
+    from gfapdefinisher.graph import BidirectedGraph
+    from gfapdefinisher.ledger import build_end_evidence_ledger
+
+    motif = DEFAULT_POLICY.telomere.motif_forward.value
+    graph = BidirectedGraph()
+    graph.add_segment("g", 3000, depth=5.0, sequence="A" * 1500 + "C" * 1500)
+    # mid ends in a 2.4 kb tract (400 repeats); a 1500 bp overlap lies inside it
+    mid = "G" * 2000 + motif * 400 if overlap_in_tract else "G" * 1000 + motif * 400 + "G" * 1000
+    graph.add_segment("mid", len(mid), depth=5.0, sequence=mid)
+    cap = "T" * 1000 + motif * 400
+    graph.add_segment("cap", len(cap), depth=5.0, sequence=cap)
+    graph.add_edge(SegmentPort("g", Strand.FORWARD), SegmentPort("mid", Strand.FORWARD), cigar="100M")
+    graph.add_edge(SegmentPort("mid", Strand.FORWARD), SegmentPort("cap", Strand.FORWARD), cigar="1500M")
+    ledger = build_end_evidence_ledger(graph, {})
+    return graph, {ev.port.to_symbol(): ev for ev in ledger}
+
+
+def test_germline_chain_does_not_join_records_inside_a_telomere_tract():
+    from gfapdefinisher.cli import _trace_germline_chain
+
+    start = SegmentPort("g", Strand.FORWARD)
+    graph, ledger_map = _germline_chain_graph(overlap_in_tract=False)
+    chain = _trace_germline_chain(graph, ledger_map, start, max_hops=3, core_coverage=60.0)
+    assert [p.to_symbol() for p in chain] == ["g+", "mid+", "cap+"]
+
+    graph, ledger_map = _germline_chain_graph(overlap_in_tract=True)
+    chain = _trace_germline_chain(graph, ledger_map, start, max_hops=3, core_coverage=60.0)
+    assert [p.to_symbol() for p in chain] == ["g+"]

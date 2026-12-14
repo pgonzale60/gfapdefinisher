@@ -843,12 +843,11 @@ def test_benchmark_df5120_rdna_chains_eukaryotic_and_rejects_bacterial_contamina
     assert not any(p.name in banned_bacterial for p in chain)
 
 
-def test_resolve_entry_stem_heuristic_orphan_cap_matching_and_rejection():
-    """Verify resolve_entry_stem populates distal_cap_port and capped_via_heuristic=True on matching orphan cap,
+def test_resolve_entry_stem_never_attaches_an_unlinked_orphan_cap():
+    """An orphan rDNA telomeric cap with matching orientation and no graph edge is not attached.
 
-    and rejects orphan caps with opposite rDNA orientation or contaminant classification.
+    The cassette stays an unresolved tangle: no distal cap, no right anchor, no unresolved-to-capped upgrade.
     """
-    # 1. Matching orphan cap test
     graph = BidirectedGraph()
     graph.add_segment("stem", length=20000, depth=60.0)
     graph.add_segment("rdna_tangle_end", length=10000, depth=200.0)
@@ -886,95 +885,16 @@ def test_resolve_entry_stem_heuristic_orphan_cap_matching_and_rejection():
     resolver = RdnaCassetteResolver(graph, ledger, annotations=annotations)
     res = resolver.resolve_entry_stem(p_stem, chrom="II", side="5p")
 
-    assert res.distal_cap_port == SegmentPort("orphan_cap", Strand.FORWARD)
-    assert res.capped_via_heuristic is True
+    assert res.distal_cap_port is None
     assert res.reached_distal_cap is False
-    assert res.quirk_record.agp_component_type == "U"
-    assert res.quirk_record.agp_linkage_evidence == "rna_tangle"
-    assert res.quirk_record.right_anchor_port == "orphan_cap+"
+    assert res.quirk_record.right_anchor_port is None
+    assert res.quirk_record.agp_linkage_evidence == "unresolved-tangle"
     assert res.end_state_record.resolved is False
-
-    # 2. Rejection of opposite rDNA orientation
-    graph_opp = BidirectedGraph()
-    graph_opp.add_segment("stem", length=20000, depth=60.0)
-    graph_opp.add_segment("rdna_tangle_end", length=10000, depth=200.0)
-    graph_opp.add_segment("orphan_cap_opp", length=5000, depth=30.0)
-    graph_opp.add_edge(p_stem, p_tangle, cigar="100M")
-
-    annotations_opp = {
-        "rdna_tangle_end": NodeAnnotations(
-            sequence_id="rdna_tangle_end",
-            barrnap_hits=[
-                BarrnapHit("rdna_tangle_end", 100, 1800, "+", "18S_rRNA", 1e-40),
-                BarrnapHit("rdna_tangle_end", 2500, 6000, "+", "28S_rRNA", 1e-60),
-            ],
-        ),
-        # Opposite orientation: intrinsic minus strand (decreasing coordinates: 18S at 4500, 28S at 100)
-        "orphan_cap_opp": NodeAnnotations(
-            sequence_id="orphan_cap_opp",
-            barrnap_hits=[
-                BarrnapHit("orphan_cap_opp", 4000, 4800, "-", "18S_rRNA", 1e-40),
-                BarrnapHit("orphan_cap_opp", 500, 2500, "-", "28S_rRNA", 1e-60),
-            ],
-        ),
-    }
-
-    ledger_opp = {
-        "stem+": _make_evidence("stem", "3p"),
-        "rdna_tangle_end+": _make_evidence("rdna_tangle_end", "3p", rdna_hit_count=2),
-        "orphan_cap_opp+": _make_evidence("orphan_cap_opp", "3p", has_terminal_telomere=True, rdna_hit_count=2),
-        "orphan_cap_opp-": _make_evidence("orphan_cap_opp", "5p", has_terminal_telomere=False, rdna_hit_count=2),
-    }
-
-    resolver_opp = RdnaCassetteResolver(graph_opp, ledger_opp, annotations=annotations_opp)
-    res_opp = resolver_opp.resolve_entry_stem(p_stem, chrom="II", side="5p")
-
-    assert res_opp.distal_cap_port is None
-    assert res_opp.capped_via_heuristic is False
-    assert res_opp.quirk_record.right_anchor_port is None
-
-    # 3. Rejection of contaminant classification
-    graph_contam = BidirectedGraph()
-    graph_contam.add_segment("stem", length=20000, depth=60.0)
-    graph_contam.add_segment("rdna_tangle_end", length=10000, depth=200.0)
-    graph_contam.add_segment("orphan_cap_contam", length=5000, depth=30.0)
-    graph_contam.add_edge(p_stem, p_tangle, cigar="100M")
-
-    annotations_contam = {
-        "rdna_tangle_end": NodeAnnotations(
-            sequence_id="rdna_tangle_end",
-            barrnap_hits=[
-                BarrnapHit("rdna_tangle_end", 100, 1800, "+", "18S_rRNA", 1e-40),
-                BarrnapHit("rdna_tangle_end", 2500, 6000, "+", "28S_rRNA", 1e-60),
-            ],
-        ),
-        "orphan_cap_contam": NodeAnnotations(
-            sequence_id="orphan_cap_contam",
-            barrnap_hits=[
-                BarrnapHit("orphan_cap_contam", 100, 1800, "+", "18S_rRNA", 1e-40),
-                BarrnapHit("orphan_cap_contam", 2500, 4500, "+", "28S_rRNA", 1e-60),
-            ],
-            tiara="bacteria",
-        ),
-    }
-
-    ledger_contam = {
-        "stem+": _make_evidence("stem", "3p"),
-        "rdna_tangle_end+": _make_evidence("rdna_tangle_end", "3p", rdna_hit_count=2),
-        "orphan_cap_contam+": _make_evidence("orphan_cap_contam", "3p", has_terminal_telomere=True, rdna_hit_count=2),
-        "orphan_cap_contam-": _make_evidence("orphan_cap_contam", "5p", has_terminal_telomere=False, rdna_hit_count=2),
-    }
-
-    resolver_contam = RdnaCassetteResolver(graph_contam, ledger_contam, annotations=annotations_contam)
-    res_contam = resolver_contam.resolve_entry_stem(p_stem, chrom="II", side="5p")
-
-    assert res_contam.distal_cap_port is None
-    assert res_contam.capped_via_heuristic is False
-    assert res_contam.quirk_record.right_anchor_port is None
+    assert "orphan_cap" not in res.quirk_record.unitig_ids
 
 
-def test_resolve_entry_stem_concatenates_all_rdna_unitigs_and_records_excluded_caps():
-    """Verify resolve_entry_stem greedily chains disconnected rDNA unitigs and records excluded orphan caps."""
+def test_resolve_entry_stem_concatenates_all_rdna_unitigs_without_capping():
+    """Verify resolve_entry_stem greedily chains disconnected rDNA unitigs and attaches no orphan cap."""
     graph = BidirectedGraph()
     graph.add_segment("stem", length=20000, depth=60.0)
     graph.add_segment("rdna_1", length=10000, depth=100.0)
@@ -1046,16 +966,15 @@ def test_resolve_entry_stem_concatenates_all_rdna_unitigs_and_records_excluded_c
     # Path must chain stem, rdna_1, then jump to rdna_2, then step to rdna_3
     assert [p.to_symbol() for p in res.path] == ["stem+", "rdna_1+", "rdna_2+", "rdna_3+"]
     assert res.unlinked_join_indices == (2,)  # jump at rdna_2
-    assert res.distal_cap_port == SegmentPort("cap_high", Strand.FORWARD)
-    assert res.excluded_unitigs == ("cap_low",)
-    assert res.quirk_record.unitig_ids == ("rdna_1", "rdna_2", "rdna_3", "cap_high")
-    assert "stem" not in res.quirk_record.unitig_ids
+    assert res.distal_cap_port is None
+    assert res.quirk_record.unitig_ids == ("rdna_1", "rdna_2", "rdna_3")
+    assert res.quirk_record.right_anchor_port is None
 
 
 @pytest.mark.bio
 @pytest.mark.benchmark
-def test_benchmark_df5120_full_rdna_concatenation_and_cap_exclusion():
-    """Verify on reference benchmark DF5120 that RdnaCassetteResolver chains all 16 rDNA unitigs and caps with utg000053l-."""
+def test_benchmark_df5120_full_rdna_concatenation_without_capping():
+    """Verify on reference benchmark DF5120 that RdnaCassetteResolver chains the rDNA unitigs and attaches no cap."""
     if not BENCHMARK_DIR.exists():
         pytest.skip(f"Benchmark DF5120 dataset not present in {BENCHMARK_DIR}")
 
@@ -1088,13 +1007,12 @@ def test_benchmark_df5120_full_rdna_concatenation_and_cap_exclusion():
     # Chains core stem + 15 rDNA tangle unitigs
     assert len(res.path) == 16
     assert res.path[0] == p_anchor
-    assert res.distal_cap_port == SegmentPort("utg000053l", Strand.REVERSE)
-    assert res.excluded_unitigs == ("utg000098l",)
-    assert len(res.quirk_record.unitig_ids) == 16
-    assert "utg000053l" in res.quirk_record.unitig_ids
+    assert res.distal_cap_port is None
+    assert len(res.quirk_record.unitig_ids) == 15
+    assert "utg000053l" not in res.quirk_record.unitig_ids
     assert "utg000013l" not in res.quirk_record.unitig_ids
-    assert res.quirk_record.right_anchor_port == "utg000053l-"
-    assert res.quirk_record.agp_linkage_evidence == "rna_tangle"
+    assert res.quirk_record.right_anchor_port is None
+    assert res.quirk_record.agp_linkage_evidence == "unresolved-tangle"
 
 
 def test_is_rdna_unitig_rejects_5s_only():
@@ -1253,13 +1171,12 @@ def test_consumed_rdna_prevents_duplicate_cassette_traversal():
 
     # Primary stem resolves the rDNA cluster
     res1 = resolver.resolve_entry_stem(p_stem1, chrom="chr1", side="3p", consumed_rdna=consumed_rdna)
-    assert res1.reached_distal_cap or res1.capped_via_heuristic
+    assert res1.reached_distal_cap
     assert res1.distal_cap_port == p_cap
     for p in res1.path[1:]:
         consumed_rdna.add(p.name)
     if res1.distal_cap_port:
         consumed_rdna.add(res1.distal_cap_port.name)
-    consumed_rdna.update(res1.excluded_unitigs)
 
     # Secondary stem entering the consumed cluster must return empty/unresolved, preventing duplicate cassette
     res2 = resolver.resolve_entry_stem(p_stem2, chrom="chr2", side="3p", consumed_rdna=consumed_rdna)

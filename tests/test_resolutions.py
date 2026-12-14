@@ -72,7 +72,6 @@ def test_interval_quirk_enum_values_and_access():
         "somatic_allelic_bubble",
         "intercalary_grs_bridge",
         "pde_terminal_cap",
-        "subtelomeric_satellite_cap",
     }
     assert {e.value for e in IntervalQuirk} == expected_values
 
@@ -210,7 +209,6 @@ def test_quirk_record_validation_and_serialization():
         read_count=7,
         core_coverage_bp_median=42.0,
         core_depth_ratio=0.16,
-        representative_sequence_selected=True,
         notes="Empirical ONT repeat array bridging",
     )
     assert isinstance(rec.unitig_ids, tuple)
@@ -220,7 +218,6 @@ def test_quirk_record_validation_and_serialization():
     d = rec.to_dict()
     assert d["quirk_type"] == "sat_gap_variable"
     assert d["unitig_ids"] == ["utg010", "utg056"]
-    assert d["representative_sequence_selected"] is True
 
     # Check TSV row serialization
     row = rec.to_tsv_row()
@@ -229,10 +226,11 @@ def test_quirk_record_validation_and_serialization():
     assert row[3] == "sat_gap_variable"
     assert row[4] == "7"
     assert row[6] == "8500"
-    assert row[19] == "True"
+    assert row[18] == "0.16"
+    assert row[19] == ""
+    assert row[22] == ""
     assert row[23] == ""
     assert row[24] == ""
-    assert row[25] == ""
 
     # Record with AGP coordinates and excluded unitigs
     rec_coords = QuirkRecord(
@@ -251,9 +249,9 @@ def test_quirk_record_validation_and_serialization():
     d_coords = rec_coords.to_dict()
     assert d_coords["excluded_unitig_ids"] == ["utg_alt"]
     row_coords = rec_coords.to_tsv_row()
-    assert row_coords[23] == "1000"
-    assert row_coords[24] == "5000"
-    assert row_coords[25] == "utg_alt"
+    assert row_coords[22] == "1000"
+    assert row_coords[23] == "5000"
+    assert row_coords[24] == "utg_alt"
 
     # Validation errors
     with pytest.raises(ValueError, match="Chromosome cannot be empty"):
@@ -305,7 +303,6 @@ def test_quirks_tsv_roundtrip(tmp_path: Path):
             read_count=7,
             core_coverage_bp_median=42.0,
             core_depth_ratio=0.16,
-            representative_sequence_selected=True,
             notes="Representative sequence selected across variable satellite array",
         ),
         QuirkRecord(
@@ -343,7 +340,6 @@ def test_quirks_tsv_roundtrip(tmp_path: Path):
     assert parsed[0].quirk_type is IntervalQuirk.SAT_GAP_VARIABLE
     assert parsed[0].spanning_read_count == 7
     assert parsed[0].length_median_bp == 8500
-    assert parsed[0].representative_sequence_selected is True
     assert parsed[0].unitig_ids == ("utg010", "utg056")
     assert parsed[0].core_depth_ratio == 0.16
 
@@ -383,7 +379,6 @@ def test_resolutions_tsv_roundtrip_new_types(tmp_path: Path):
             agp_end=5000,
             core_coverage_bp_median=45.0,
             core_depth_ratio=1.0,
-            representative_sequence_selected=True,
             notes="Traversed 2-hop diploid somatic bubble selecting higher-depth primary allele",
         ),
         ResolutionRecord(
@@ -400,7 +395,6 @@ def test_resolutions_tsv_roundtrip_new_types(tmp_path: Path):
             agp_end=9000,
             core_coverage_bp_median=45.0,
             core_depth_ratio=0.12,
-            representative_sequence_selected=True,
             notes="Intact non-eliminated germline-restricted bridge unitig across paired PDE forks",
         ),
         ResolutionRecord(
@@ -418,25 +412,7 @@ def test_resolutions_tsv_roundtrip_new_types(tmp_path: Path):
             agp_end=12000,
             core_coverage_bp_median=45.0,
             core_depth_ratio=0.15,
-            representative_sequence_selected=True,
             notes="Terminal PDE fork resolved by walking germline continuation chain to telomeric cap",
-        ),
-        ResolutionRecord(
-            feature_id="subtelomeric_satellite_cap:III:3p:1",
-            chrom="III",
-            side="3p",
-            quirk_type=ResolutionType.SUBTELOMERIC_SATELLITE_CAP,
-            left_anchor_port="sat_arm+",
-            right_anchor_port="orphan_cap+",
-            agp_component_type="U",
-            agp_linkage_evidence="unbridged",
-            unitig_ids=("utg_sat_arm",),
-            agp_start=12001,
-            agp_end=15000,
-            core_coverage_bp_median=45.0,
-            core_depth_ratio=0.10,
-            representative_sequence_selected=False,
-            notes="Tandem-satellite germline arm capped via k-mer monomer matching to orphan cap",
         ),
     ]
 
@@ -444,7 +420,7 @@ def test_resolutions_tsv_roundtrip_new_types(tmp_path: Path):
     tsv_content = emit_resolutions_tsv(records)
     assert tsv_content.startswith("\t".join(RESOLUTION_COLUMNS))
     parsed = parse_resolutions_tsv(tsv_content)
-    assert len(parsed) == 4
+    assert len(parsed) == 3
 
     assert parsed[0].feature_id == "somatic_allelic_bubble:I:mid:1"
     assert parsed[0].quirk_type is ResolutionType.SOMATIC_ALLELIC_BUBBLE
@@ -468,13 +444,6 @@ def test_resolutions_tsv_roundtrip_new_types(tmp_path: Path):
     assert parsed[2].agp_start == 9001
     assert parsed[2].agp_end == 12000
 
-    assert parsed[3].feature_id == "subtelomeric_satellite_cap:III:3p:1"
-    assert parsed[3].quirk_type is ResolutionType.SUBTELOMERIC_SATELLITE_CAP
-    assert parsed[3].agp_component_type == "U"
-    assert parsed[3].agp_linkage_evidence == "unbridged"
-    assert parsed[3].agp_start == 12001
-    assert parsed[3].agp_end == 15000
-
     # File-based round-trip
     tsv_file = tmp_path / "resolutions.tsv"
     emit_resolutions_tsv(records, tsv_file)
@@ -488,37 +457,6 @@ def test_resolutions_tsv_roundtrip_new_types(tmp_path: Path):
     )
     parsed_commented = parse_resolutions_tsv(commented_tsv)
     assert parsed_commented == parsed
-
-
-def test_sat_gap_variable_resolution_rule_semantics():
-    """Verify that when a sat_gap_variable is bridged via representative sequence,
-
-    the end state resolves to end_complete rather than end_germline_orphan.
-    """
-    quirk = QuirkRecord(
-        feature_id="sat_gap_variable:IV:3p:1",
-        chrom="IV",
-        side="3p",
-        quirk_type=IntervalQuirk.SAT_GAP_VARIABLE,
-        spanning_read_count=7,
-        length_median_bp=8500,
-        representative_sequence_selected=True,
-    )
-    assert quirk.representative_sequence_selected is True
-
-    # Once resolved with representative sequence, end state is END_COMPLETE
-    end_state = EndStateRecord(
-        feature_id="end_complete:IV:3p",
-        chrom="IV",
-        side="3p",
-        state=EndState.END_COMPLETE,
-        somatic_port="utg009+",
-        germline_port="utg056+",
-        resolved=True,
-        notes="Resolved via representative sequence for sat_gap_variable:IV:3p:1",
-    )
-    assert end_state.state is EndState.END_COMPLETE
-    assert end_state.resolved is True
 
 
 def test_end_states_tsv_roundtrip(tmp_path: Path):

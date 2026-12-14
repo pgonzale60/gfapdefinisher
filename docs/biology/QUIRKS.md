@@ -1,7 +1,7 @@
 # Biological Quirk and End-State Taxonomy
 
 This document establishes the ratified 3-layer biological feature taxonomy for `gfapdefinisher` and downstream consumers (e.g. `PDE_origin`).
-Rather than silently flattening complex assembly graph features or collapsing variable repeats into generic `N` gaps, `gfapdefinisher` emits a typed biological ledger (`quirks.tsv`) and AGP uncertainty metadata alongside finished T2T pseudomolecules.
+Rather than silently flattening complex assembly graph features, `gfapdefinisher` emits a typed biological ledger (`quirks.tsv`) and AGP uncertainty metadata alongside finished T2T pseudomolecules.
 
 Ratified in [GitHub Issue #26](https://github.com/pgonzale60/gfapdefinisher/issues/26).
 
@@ -118,12 +118,12 @@ When an assembly arm is interrupted by a subterminal variable-length satellite r
      - `repeat_monomer_len_bp`
      - `copy_number_range`
 
-2. **Representative Sequence Selection (BIO-004)**:
-   - Select a single representative spanning repeat sequence from the empirical read pool (typically matching the median read length) to bridge the interval.
-   - **Zero `N` Gaps**: Do NOT collapse the repeat into a 100-bp `N` scaffolding gap. The finished assembly sequence must contain the authentic representative nucleotide sequence for downstream Tandem Repeats Finder (TRF) annotation.
+2. **Declared N Gap (BIO-004)**:
+   - `finish` declares an N gap sized to the median spanning read length. It copies no read sequence and builds no consensus, so the output holds only unitig sequence and declared N gaps.
+   - The representative repeat sequence for downstream Tandem Repeats Finder (TRF) annotation enters the curated assembly through a reviewed recipe replayed with `curate`, which carries one continuous supported read sequence across the gap.
 
-3. **End-State Resolution**:
-   - Once the distal germline cap is connected via the representative sequence, the chromosome end state resolves to **`end_complete`** (NOT `end_germline_orphan`).
+3. **End-State Record**:
+   - Once spanning reads at the policy floor connect the distal germline cap, the `end_states.tsv` record is **`end_complete`** (NOT `end_germline_orphan`). It describes the graph state. It is not a cap call: `end_candidates.json` lists the candidate records and calls no end capped.
    - `end_germline_orphan` is strictly reserved for germline caps that remain unbridged or unconnected even after bridging attempts.
 
 4. **Quirk Ledger Record Emission**:
@@ -133,4 +133,3 @@ When an assembly arm is interrupted by a subterminal variable-length satellite r
      - Read-length distribution metrics (`length_min_bp`, `length_median_bp`, `length_max_bp`, `length_iqr_bp`)
      - Repeat monomer details (`repeat_monomer_len_bp`, `copy_number_range`)
      - AGP metadata (`agp_component_type`, `agp_linkage_evidence`)
-     - Representative sequence selection flag (`representative_sequence_selected = True`)

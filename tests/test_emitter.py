@@ -6,7 +6,7 @@ Verifies:
 - Dovetail overlap-aware sequence stitching (BIO-005).
 - FASTA and AGP v2.1 serialization and round-trip parsing.
 - QuirkRecord sequence provenance and unpolished flag serialization.
-- ONT-derived bridge representative sequence splicing (BIO-004).
+- Unpolished-component splicing and provenance tags.
 """
 
 from io import StringIO
@@ -37,7 +37,7 @@ from gfapdefinisher.emitter import (
     parse_summary_tsv,
 )
 from gfapdefinisher.graph import BidirectedGraph
-from gfapdefinisher.models import SegmentPort, Strand
+from gfapdefinisher.models import Strand
 from gfapdefinisher.policy import DEFAULT_POLICY
 from gfapdefinisher.resolutions import (
     IntervalQuirk,
@@ -49,7 +49,6 @@ from gfapdefinisher.resolutions import (
     emit_quirks_tsv,
     parse_quirks_tsv,
 )
-from gfapdefinisher.resolver import OntBridgingEngine
 
 
 def test_sequence_provenance_enum_values_and_access():
@@ -57,7 +56,6 @@ def test_sequence_provenance_enum_values_and_access():
         "HiFi-core",
         "HiFi-germline",
         "HiFi-1x",
-        "ONT-derived",
         "rDNA-chained",
     }
     assert {p.value for p in SequenceProvenance} == expected_values
@@ -66,19 +64,17 @@ def test_sequence_provenance_enum_values_and_access():
     assert SequenceProvenance.HIFI_CORE == "HiFi-core"
     assert SequenceProvenance.HIFI_GERMLINE == "HiFi-germline"
     assert SequenceProvenance.HIFI_1X == "HiFi-1x"
-    assert SequenceProvenance.ONT_DERIVED == "ONT-derived"
     assert SequenceProvenance.RDNA_CHAINED == "rDNA-chained"
 
     # Lowercase attribute access
     assert SequenceProvenance.hifi_core == "HiFi-core"
     assert SequenceProvenance.hifi_germline == "HiFi-germline"
     assert SequenceProvenance.hifi_1x == "HiFi-1x"
-    assert SequenceProvenance.ont_derived == "ONT-derived"
     assert SequenceProvenance.rdna_chained == "rDNA-chained"
 
     # From string instantiation
     assert SequenceProvenance("HiFi-core") is SequenceProvenance.HIFI_CORE
-    assert SequenceProvenance("ONT-derived") is SequenceProvenance.ONT_DERIVED
+    assert SequenceProvenance("rDNA-chained") is SequenceProvenance.RDNA_CHAINED
 
 
 def test_no_confidence_attributes_in_emitter():
@@ -126,10 +122,10 @@ def test_path_component_validation_and_properties():
         strand="-",
         sequence="GATTACA",
         overlap_to_next_bp=0,
-        sequence_provenance="ONT-derived",
+        sequence_provenance="rDNA-chained",
         unpolished=True,
     )
-    assert comp_str_prov.sequence_provenance is SequenceProvenance.ONT_DERIVED
+    assert comp_str_prov.sequence_provenance is SequenceProvenance.RDNA_CHAINED
     assert comp_str_prov.unpolished is True
     assert comp_str_prov.is_unpolished is True
 
@@ -176,7 +172,7 @@ def test_agp_record_validation_and_line_serialization():
         component_beg=1,
         component_end=500,
         orientation="+",
-        sequence_provenance=SequenceProvenance.ONT_DERIVED,
+        sequence_provenance=SequenceProvenance.RDNA_CHAINED,
         unpolished=True,
         comment="BIO-004 satellite gap bridge",
     )
@@ -184,7 +180,7 @@ def test_agp_record_validation_and_line_serialization():
     ont_line = ont_rec.to_line()
     assert (
         ont_line
-        == "chrI\t1001\t1500\t2\tW\tont_read_009\t1\t500\t+\t# provenance=ONT-derived;unpolished=True; BIO-004 satellite gap bridge"
+        == "chrI\t1001\t1500\t2\tW\tont_read_009\t1\t500\t+\t# provenance=rDNA-chained;unpolished=True; BIO-004 satellite gap bridge"
     )
 
     # Gap record (type 'U') without provenance
@@ -348,8 +344,8 @@ def test_assemble_scaffold_sequence_minus_strand_component():
     assert r2.component_end - r2.component_beg + 1 == 7
 
 
-def test_assemble_scaffold_sequence_ont_bridge_bio_004():
-    """Verify splicing of unpolished ONT-derived bridge representative sequence (BIO-004)."""
+def test_assemble_scaffold_sequence_splices_unpolished_component():
+    """Verify splicing of a component flagged unpolished, with its provenance and flag in AGP."""
     left_hifi = PathComponent(
         segment_id="utg_left",
         strand="+",
@@ -363,7 +359,7 @@ def test_assemble_scaffold_sequence_ont_bridge_bio_004():
         strand="+",
         sequence="C" * 250,  # 250 bp variable satellite array
         overlap_to_next_bp=0,
-        sequence_provenance=SequenceProvenance.ONT_DERIVED,
+        sequence_provenance=SequenceProvenance.RDNA_CHAINED,
         unpolished=True,
     )
     right_hifi = PathComponent(
@@ -384,10 +380,10 @@ def test_assemble_scaffold_sequence_ont_bridge_bio_004():
     assert r_bridge.object_id == "chrV"
     assert r_bridge.object_beg == 101
     assert r_bridge.object_end == 350
-    assert r_bridge.sequence_provenance is SequenceProvenance.ONT_DERIVED
+    assert r_bridge.sequence_provenance is SequenceProvenance.RDNA_CHAINED
     assert r_bridge.unpolished is True
     assert r_bridge.is_unpolished is True
-    assert "# provenance=ONT-derived;unpolished=True" in r_bridge.to_line()
+    assert "# provenance=rDNA-chained;unpolished=True" in r_bridge.to_line()
 
 
 def test_assemble_scaffold_sequence_overlap_exceeds_length_raises():
@@ -446,7 +442,7 @@ def test_emit_and_parse_agp_roundtrip(tmp_path: Path):
             component_beg=1,
             component_end=800,
             orientation="+",
-            sequence_provenance=SequenceProvenance.ONT_DERIVED,
+            sequence_provenance=SequenceProvenance.RDNA_CHAINED,
             unpolished=True,
             comment="variable satellite repeat bridge",
         ),
@@ -495,7 +491,7 @@ def test_emit_and_parse_agp_roundtrip(tmp_path: Path):
     assert parsed[1].object_id == "chrI"
     assert parsed[1].object_beg == 1001
     assert parsed[1].object_end == 1800
-    assert parsed[1].sequence_provenance is SequenceProvenance.ONT_DERIVED
+    assert parsed[1].sequence_provenance is SequenceProvenance.RDNA_CHAINED
     assert parsed[1].unpolished is True
     assert "variable satellite repeat bridge" in (parsed[1].comment or "")
 
@@ -511,7 +507,7 @@ def test_emit_and_parse_agp_roundtrip(tmp_path: Path):
     emit_agp(records, f_path)
     parsed_fs = parse_agp(f_path)
     assert len(parsed_fs) == 4
-    assert parsed_fs[1].sequence_provenance is SequenceProvenance.ONT_DERIVED
+    assert parsed_fs[1].sequence_provenance is SequenceProvenance.RDNA_CHAINED
 
 
 def test_quirk_record_sequence_provenance_and_unpolished_tsv_roundtrip(tmp_path: Path):
@@ -526,8 +522,7 @@ def test_quirk_record_sequence_provenance_and_unpolished_tsv_roundtrip(tmp_path:
             length_min_bp=8200,
             length_median_bp=8500,
             length_max_bp=8900,
-            representative_sequence_selected=True,
-            sequence_provenance="ONT-derived",
+            sequence_provenance="rDNA-chained",
             unpolished=True,
             notes="Bridged variable satellite gap",
         ),
@@ -538,7 +533,6 @@ def test_quirk_record_sequence_provenance_and_unpolished_tsv_roundtrip(tmp_path:
             quirk_type=IntervalQuirk.LOW_SUPPORT_STUB,
             unitig_ids=("utg179",),
             read_count=2,
-            representative_sequence_selected=False,
             sequence_provenance=None,
             unpolished=False,
             notes="Unbridged dropout stub",
@@ -552,61 +546,12 @@ def test_quirk_record_sequence_provenance_and_unpolished_tsv_roundtrip(tmp_path:
 
     assert len(parsed) == 2
     assert parsed[0].feature_id == "sat_gap_variable:IV:3p:1"
-    assert parsed[0].representative_sequence_selected is True
-    assert parsed[0].sequence_provenance == "ONT-derived"
+    assert parsed[0].sequence_provenance == "rDNA-chained"
     assert parsed[0].unpolished is True
 
     assert parsed[1].feature_id == "low_support_stub:V:3p:1"
-    assert parsed[1].representative_sequence_selected is False
     assert parsed[1].sequence_provenance is None
     assert parsed[1].unpolished is False
-
-
-def test_resolver_satellite_gap_and_dropout_populate_ont_provenance_and_unpolished():
-    """Verify resolver populates sequence_provenance='ONT-derived' and unpolished=True when rep selected."""
-    engine = OntBridgingEngine()
-
-    p_left = SegmentPort("utg_l", Strand.FORWARD)
-    p_right = SegmentPort("utg_r", Strand.FORWARD)
-
-    # 1. resolve_satellite_gap with bridging reads
-    paf_lines = [
-        "read1\t30000\t1000\t3000\t+\tutg_l\t50000\t48000\t50000\t2000\t2000\t60",
-        "read1\t30000\t4000\t6000\t+\tutg_r\t50000\t0\t2000\t2000\t2000\t60",
-        "read2\t30000\t1000\t3000\t+\tutg_l\t50000\t48000\t50000\t2000\t2000\t60",
-        "read2\t30000\t4000\t6000\t+\tutg_r\t50000\t0\t2000\t2000\t2000\t60",
-    ]
-    reads_seq = {
-        "read1": "A" * 3000 + "G" * 1000 + "T" * 26000,
-        "read2": "A" * 3000 + "G" * 1000 + "T" * 26000,
-    }
-    sat_res = engine.resolve_satellite_gap(
-        chrom="IV",
-        side="3p",
-        left_port=p_left,
-        right_port=p_right,
-        paf_source=paf_lines,
-        reads_sequences=reads_seq,
-    )
-    assert sat_res.quirk_record.representative_sequence_selected is True
-    assert sat_res.quirk_record.sequence_provenance == "ONT-derived"
-    assert sat_res.quirk_record.unpolished is True
-
-    # 2. resolve_somatic_dropout with bridging reads
-    p_som = SegmentPort("utg_som", Strand.REVERSE)
-    drop_quirk, drop_end, rep_seq = engine.resolve_somatic_dropout(
-        chrom="IV",
-        side="3p",
-        stem_port=p_left,
-        germline_port=p_right,
-        somatic_port=p_som,
-        paf_path=paf_lines,
-        reads_fasta=reads_seq,
-    )
-    assert drop_quirk.representative_sequence_selected is True
-    assert drop_quirk.sequence_provenance == "ONT-derived"
-    assert drop_quirk.unpolished is True
-    assert rep_seq is not None
 
 
 def test_fasta_agp_emitter_unknown_gap_rdna_tangle():
@@ -734,7 +679,7 @@ def test_emit_grs_bed_coordinates_and_strict_exclusions(tmp_path: Path):
             linkage="yes",
             linkage_evidence="satellite-kmer",
         ),
-        # ONT-derived unpolished bridge (strictly excluded)
+        # rDNA-chained unpolished bridge (strictly excluded)
         AgpRecord(
             object_id="chrI",
             object_beg=2601,
@@ -745,7 +690,7 @@ def test_emit_grs_bed_coordinates_and_strict_exclusions(tmp_path: Path):
             component_beg=1,
             component_end=1000,
             orientation="+",
-            sequence_provenance=SequenceProvenance.ONT_DERIVED,
+            sequence_provenance=SequenceProvenance.RDNA_CHAINED,
             unpolished=True,
         ),
         # Second HiFi-germline segment on chrII

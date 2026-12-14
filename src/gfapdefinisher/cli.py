@@ -45,7 +45,6 @@ from gfapdefinisher.models import SegmentPort, Strand
 from gfapdefinisher.policy import DEFAULT_POLICY
 from gfapdefinisher.rdna import RdnaCassetteResolver, RdnaResolution
 from gfapdefinisher.resolutions import (
-    EndState,
     EndStateRecord,
     JunctionRecord,
     ResolutionRecord,
@@ -58,12 +57,11 @@ from gfapdefinisher.resolutions import (
 )
 from gfapdefinisher.resolver import (
     OntBridgingEngine,
-    PafHit,
     SatelliteGapResolution,
     _parse_port_spec,
-    parse_paf_hits,
     reverse_complement,
 )
+from gfapdefinisher.telomere import overlap_in_terminal_tract
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -88,7 +86,11 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     finish_parser = subparsers.add_parser(
-        "finish", help="End-to-end pipeline CLI for T2T finishing and ledger emission"
+        "finish",
+        help=(
+            "Write graph-contiguous scaffolds (unitig sequence and declared N gaps) and per-end candidate "
+            "records; no end is called capped"
+        ),
     )
     finish_parser.add_argument("--gfa", required=True, type=Path, help="Path to input GFA1 file (.gfa or .gfa.gz)")
     finish_parser.add_argument("--tiara", type=Path, default=None, help="Path to Tiara classification tabular output")
@@ -99,13 +101,6 @@ def create_parser() -> argparse.ArgumentParser:
         default=None,
         dest="ont_paf",
         help="Optional path to spanning long-read PAF alignment",
-    )
-    finish_parser.add_argument(
-        "--ont-reads",
-        type=Path,
-        default=None,
-        dest="ont_reads",
-        help="Optional path to long reads FASTA/FASTQ for representative sequence slicing",
     )
     finish_parser.add_argument(
         "--out-dir",
@@ -165,7 +160,8 @@ def create_parser() -> argparse.ArgumentParser:
         dest="nominate_super",
         help=(
             "Nominate large sequences with break site evidence as SUPER chromosomes and write the "
-            "chromosome-end uncertainty catalog (end_catalog.tsv, ambiguity_groups.tsv)"
+            "chromosome-end uncertainty catalog and candidate records "
+            "(end_catalog.tsv, ambiguity_groups.tsv, end_candidates.json)"
         ),
     )
     finish_parser.add_argument(
@@ -257,6 +253,21 @@ def _find_overlap_len(graph: BidirectedGraph, from_port: SegmentPort, to_port: S
     return 0
 
 
+def _oriented_sequence(graph: BidirectedGraph, port: SegmentPort) -> str:
+    seg = graph.segments.get(port.name)
+    seq = (seg.sequence if seg is not None else None) or ""
+    return seq if port.strand == Strand.FORWARD else reverse_complement(seq)
+
+
+def _join_inside_tract(graph: BidirectedGraph, from_port: SegmentPort, to_port: SegmentPort) -> bool:
+    """Whether the dovetail from_port -> to_port overlaps inside a telomeric tract of either record."""
+    return overlap_in_terminal_tract(
+        _oriented_sequence(graph, from_port),
+        _oriented_sequence(graph, to_port),
+        _find_overlap_len(graph, from_port, to_port),
+    )
+
+
 def _is_contam_unitig(ledger_map: Mapping[str, Any], name: str) -> bool:
     contam_classes = ("bacteria", "archaea", "prokarya", "contaminant")
     for key in (f"{name}+", f"{name}-", f"{name}:5p", f"{name}:3p", name):
@@ -307,7 +318,7 @@ def _trace_germline_chain(
         edges = graph.edges_from(curr) if hasattr(graph, "edges_from") else graph.get_outgoing(curr)
         for e in edges:
             nxt = e.to_port
-            if nxt in visited:
+            if nxt in visited or _join_inside_tract(graph, curr, nxt):
                 continue
             nxt_seg = graph.segments.get(nxt.name)
             is_core_depth = (
@@ -335,7 +346,6 @@ def build_scaffolds(
     end_states: Sequence[EndStateRecord],
     resolutions: Sequence[ResolutionRecord] | None = None,
     gap_resolutions: Sequence[SatelliteGapResolution] = (),
-    dropout_resolutions: Sequence[tuple[ResolutionRecord, EndStateRecord, str | None]] = (),
     rdna_resolutions: Sequence[RdnaResolution] = (),
     prefix: str = "",
     junctions: Sequence[JunctionRecord] = (),
@@ -379,11 +389,6 @@ def build_scaffolds(
             gap_by_left_seg[l_name] = g
         elif g.chrom:
             gap_by_left_seg[g.chrom] = g
-
-    dropout_by_anchor: dict[str, tuple[ResolutionRecord, EndStateRecord, str]] = {}
-    for rrec, erec, dseq in dropout_resolutions:
-        if dseq:
-            dropout_by_anchor[erec.chrom] = (rrec, erec, dseq)
 
     junctions_by_stem: dict[str, JunctionRecord] = {j.stem_port: j for j in junctions}
     junctions_by_germ: dict[str, JunctionRecord] = {
@@ -536,8 +541,6 @@ def build_scaffolds(
     elif quirks is not None:
         for rec in quirks:
             consumed.update(rec.excluded_unitig_ids)
-    for r in rdna_resolutions:
-        consumed.update(r.excluded_unitigs)
 
     continuation_targets: set[str] = set()
     for gres in gap_resolutions:
@@ -559,11 +562,6 @@ def build_scaffolds(
     for _stem_p, (bridge_p, next_stem) in bridge_forward.items():
         continuation_targets.add(bridge_p.name)
         continuation_targets.add(next_stem.name)
-
-    for _rrec, erec, _dseq in dropout_resolutions:
-        if erec.germline_port:
-            g_name = erec.germline_port.rstrip("+-")
-            continuation_targets.add(g_name)
 
     for r in rdna_resolutions:
         if len(r.path) > 1:
@@ -806,45 +804,13 @@ def build_scaffolds(
         if first_port.name in rdna_5p:
             r = rdna_5p[first_port.name]
             twin_path = [p.invert() for p in reversed(r.path)]
-            if r.capped_via_heuristic and r.distal_cap_port is not None:
-                cap_port = r.distal_cap_port
-                cap_strand = cap_port.invert().strand.to_symbol()
-                cap_seg = graph.segments.get(cap_port.name)
-                cap_seq = (
-                    cap_seg.sequence
-                    if (cap_strand == "+" and cap_seg is not None)
-                    else reverse_complement(cap_seg.sequence if cap_seg is not None else "")
-                )
-                if _add_comp(
-                    PathComponent(
-                        segment_id=cap_port.name,
-                        strand=cap_strand,
-                        sequence=cap_seq,
-                        overlap_to_next_bp=0,
-                        sequence_provenance=SequenceProvenance.HIFI_GERMLINE,
-                    )
-                ):
-                    _add_comp(
-                        PathComponent(
-                            segment_id="rdna_tangle_gap",
-                            strand="+",
-                            is_gap=True,
-                            gap_length=DEFAULT_AGP_POLICY.unknown_gap_bp.value,
-                            gap_type="repeat",
-                            linkage="yes",
-                            linkage_evidence="rna_tangle",
-                            overlap_to_next_bp=0,
-                            gap_component_type="U",
-                        )
-                    )
-
             for i, port in enumerate(twin_path[:-1]):
                 p_seg = graph.segments[port.name]
                 p_seq = p_seg.sequence if port.strand == Strand.FORWARD else reverse_complement(p_seg.sequence or "")
                 nxt_port = twin_path[i + 1] if i < len(twin_path) - 2 else first_port
                 has_edge = any(e.to_port == nxt_port for e in graph.get_outgoing(port))
                 prov = SequenceProvenance.RDNA_CHAINED
-                if i == 0 and not (r.capped_via_heuristic and r.distal_cap_port is not None):
+                if i == 0:
                     prov = SequenceProvenance.HIFI_GERMLINE
                 if _add_comp(
                     PathComponent(
@@ -869,7 +835,6 @@ def build_scaffolds(
                                 gap_component_type="U",
                             )
                         )
-            consumed.update(r.excluded_unitigs)
         else:
             # 5p germline continuation extension
             first_inv = first_port.invert()
@@ -920,8 +885,6 @@ def build_scaffolds(
                         for ip in reversed(gres.intermediate_ports):
                             if ip.name in graph.segments:
                                 placed_u.append(ip.name)
-                    elif gres.representative_sequence and gres.representative_read:
-                        placed_u.append(gres.representative_read.qname)
                     if placed_u:
                         qrec.unitig_ids = tuple(placed_u)
                 r_strand = (
@@ -990,17 +953,6 @@ def build_scaffolds(
                                     gap_component_type="U",
                                 )
                             )
-                elif gres.representative_sequence and gres.representative_read:
-                    _add_comp(
-                        PathComponent(
-                            segment_id=gres.representative_read.qname,
-                            strand="-",
-                            sequence=reverse_complement(gres.representative_sequence or ""),
-                            overlap_to_next_bp=0,
-                            sequence_provenance=SequenceProvenance.ONT_DERIVED,
-                            unpolished=True,
-                        )
-                    )
                 else:
                     gap_len = (
                         int(round(gres.median_gap_bp))
@@ -1008,13 +960,7 @@ def build_scaffolds(
                         else DEFAULT_AGP_POLICY.unknown_gap_bp.value
                     )
                     gap_type = (
-                        "repeat"
-                        if (
-                            qrec
-                            and qrec.resolution_type
-                            in (ResolutionType.SAT_GAP_VARIABLE, ResolutionType.SUBTELOMERIC_SATELLITE_CAP)
-                        )
-                        else "scaffold"
+                        "repeat" if (qrec and qrec.resolution_type == ResolutionType.SAT_GAP_VARIABLE) else "scaffold"
                     )
                     gap_ev = (
                         qrec.agp_linkage_evidence
@@ -1093,11 +1039,7 @@ def build_scaffolds(
                 p_seq = p_seg.sequence if port.strand == Strand.FORWARD else reverse_complement(p_seg.sequence or "")
                 nxt_port = r.path[i + 1] if i < len(r.path) - 1 else None
                 has_nxt_edge = any(e.to_port == nxt_port for e in graph.get_outgoing(port)) if nxt_port else False
-                prov = (
-                    SequenceProvenance.HIFI_GERMLINE
-                    if (i == len(r.path) - 1 and not (r.capped_via_heuristic and r.distal_cap_port is not None))
-                    else SequenceProvenance.RDNA_CHAINED
-                )
+                prov = SequenceProvenance.HIFI_GERMLINE if i == len(r.path) - 1 else SequenceProvenance.RDNA_CHAINED
                 if _add_comp(
                     PathComponent(
                         segment_id=port.name,
@@ -1122,66 +1064,6 @@ def build_scaffolds(
                             )
                         )
 
-            if r.capped_via_heuristic and r.distal_cap_port is not None:
-                cap_port = r.distal_cap_port
-                cap_seg = graph.segments.get(cap_port.name)
-                cap_strand = cap_port.strand.to_symbol()
-                cap_seq = (
-                    cap_seg.sequence
-                    if (cap_strand == "+" and cap_seg is not None)
-                    else reverse_complement(cap_seg.sequence if cap_seg is not None else "")
-                )
-                _add_comp(
-                    PathComponent(
-                        segment_id="rdna_tangle_gap",
-                        strand="+",
-                        is_gap=True,
-                        gap_length=DEFAULT_AGP_POLICY.unknown_gap_bp.value,
-                        gap_type="repeat",
-                        linkage="yes",
-                        linkage_evidence="rna_tangle",
-                        overlap_to_next_bp=0,
-                        gap_component_type="U",
-                    )
-                )
-                _add_comp(
-                    PathComponent(
-                        segment_id=cap_port.name,
-                        strand=cap_strand,
-                        sequence=cap_seq,
-                        overlap_to_next_bp=0,
-                        sequence_provenance=SequenceProvenance.HIFI_GERMLINE,
-                    )
-                )
-            consumed.update(r.excluded_unitigs)
-        elif last_port.name in dropout_by_anchor:
-            # Somatic dropout rescue
-            dqrec, derec, dseq = dropout_by_anchor[last_port.name]
-            g_sym = derec.germline_port
-            if g_sym:
-                g_name, g_strand = _parse_port_spec(g_sym)
-                _add_comp(
-                    PathComponent(
-                        segment_id=f"{last_port.name}_ont_rescue",
-                        strand="+",
-                        sequence=dseq,
-                        overlap_to_next_bp=0,
-                        sequence_provenance=SequenceProvenance.ONT_DERIVED,
-                        unpolished=True,
-                    )
-                )
-                if g_name in graph.segments:
-                    g_seg = graph.segments[g_name]
-                    g_seq = g_seg.sequence if g_strand == Strand.FORWARD else reverse_complement(g_seg.sequence or "")
-                    _add_comp(
-                        PathComponent(
-                            segment_id=g_name,
-                            strand=g_strand.to_symbol(),
-                            sequence=g_seq,
-                            overlap_to_next_bp=0,
-                            sequence_provenance=SequenceProvenance.HIFI_GERMLINE,
-                        )
-                    )
         else:
             # 3p germline continuation extension
             if last_port.to_symbol() in junctions_by_stem:
@@ -1262,8 +1144,6 @@ def build_scaffolds(
                     for ip in gres.intermediate_ports:
                         if ip.name in graph.segments:
                             placed_u.append(ip.name)
-                elif gres.representative_sequence and gres.representative_read:
-                    placed_u.append(gres.representative_read.qname)
                 if r_name and r_name in graph.segments:
                     placed_u.append(r_name)
                 if placed_u:
@@ -1318,29 +1198,12 @@ def build_scaffolds(
                         gap_component_type="U",
                     )
                 )
-            elif gres.representative_sequence and gres.representative_read:
-                _add_comp(
-                    PathComponent(
-                        segment_id=gres.representative_read.qname,
-                        strand="+",
-                        sequence=gres.representative_sequence,
-                        overlap_to_next_bp=0,
-                        sequence_provenance=SequenceProvenance.ONT_DERIVED,
-                        unpolished=True,
-                    )
-                )
             else:
                 gap_len = (
                     int(round(gres.median_gap_bp)) if gres.median_gap_bp else DEFAULT_AGP_POLICY.unknown_gap_bp.value
                 )
                 gap_type = (
-                    "repeat"
-                    if (
-                        qrec
-                        and qrec.resolution_type
-                        in (ResolutionType.SAT_GAP_VARIABLE, ResolutionType.SUBTELOMERIC_SATELLITE_CAP)
-                    )
-                    else "scaffold"
+                    "repeat" if (qrec and qrec.resolution_type == ResolutionType.SAT_GAP_VARIABLE) else "scaffold"
                 )
                 gap_ev = (
                     qrec.agp_linkage_evidence
@@ -1649,57 +1512,7 @@ def run_finish(args: argparse.Namespace) -> None:
             paf_source=args.ont_paf,
             end_states=end_state_records,
             quirks=resolution_records,
-            reads_sequences=args.ont_reads,
         )
-
-        dropout_recs = [
-            rec
-            for rec in end_state_records
-            if (
-                rec.state == EndState.END_SOMATIC_MISSING
-                and rec.somatic_port
-                and rec.germline_port
-                and not engine._has_terminal_telomere(rec.germline_port)
-            )
-        ]
-        if dropout_recs:
-            dropout_targets: set[str] = set()
-            dropout_specs: list[tuple[EndStateRecord, SegmentPort, SegmentPort, SegmentPort, set[str]]] = []
-            for rec in dropout_recs:
-                assert rec.germline_port is not None and rec.somatic_port is not None
-                stem_p = SegmentPort(rec.chrom, Strand.FORWARD if rec.side == "3p" else Strand.REVERSE)
-                g_name, g_strand = _parse_port_spec(rec.germline_port)
-                s_name, s_strand = _parse_port_spec(rec.somatic_port)
-                g_port = SegmentPort(g_name, g_strand)
-                s_port = SegmentPort(s_name, s_strand)
-                cand_names = {stem_p.name, g_port.name} | {t.name for t in engine._find_distal_germline_targets(g_port)}
-                for name in cand_names:
-                    dropout_targets.update((name, f"{name}+", f"{name}-"))
-                dropout_specs.append((rec, stem_p, g_port, s_port, cand_names))
-
-            dropout_hits_by_target: dict[str, list[PafHit]] = defaultdict(list)
-            for hit in parse_paf_hits(args.ont_paf, target_names=dropout_targets, include_tags=False):
-                dropout_hits_by_target[hit.tname.rstrip("+-")].append(hit)
-
-            for rec, stem_p, g_port, s_port, cand_names in dropout_specs:
-                rec_hits = [h for name in cand_names for h in dropout_hits_by_target.get(name, ())]
-                d_qrec, d_erec, d_seq = engine.resolve_somatic_dropout(
-                    chrom=rec.chrom,
-                    side=rec.side,
-                    stem_port=stem_p,
-                    germline_port=g_port,
-                    somatic_port=s_port,
-                    paf_path=rec_hits,
-                    reads_fasta=args.ont_reads,
-                    core_coverage_bp_median=rec.core_coverage_bp_median,
-                    somatic_depth_ratio=rec.somatic_depth_ratio,
-                    germline_depth_ratio=rec.germline_depth_ratio,
-                )
-                if d_erec.resolved:
-                    rec.state = d_erec.state
-                    rec.resolved = d_erec.resolved
-                    rec.notes = d_erec.notes
-                    resolution_records.append(d_qrec)
 
         for rec in end_state_records:
             som_port, som_ratio = pre_somatic.get((rec.chrom, rec.side), (None, None))
@@ -1733,17 +1546,13 @@ def run_finish(args: argparse.Namespace) -> None:
             for p in res.path[1:]:
                 rdna_chained_names.add(p.name)
                 consumed_rdna.add(p.name)
-            consumed_rdna.update(res.excluded_unitigs)
             if res.distal_cap_port is not None:
                 rdna_chained_names.add(res.distal_cap_port.name)
                 consumed_rdna.add(res.distal_cap_port.name)
 
-            if res.reached_distal_cap or res.capped_via_heuristic or res.is_intercalary:
+            if res.reached_distal_cap or res.is_intercalary:
                 rec_to_add = res.end_state_record
-                if res.capped_via_heuristic and res.distal_cap_port is not None:
-                    rec_to_add.germline_port = res.distal_cap_port.to_symbol()
-                    rec_to_add.resolved = True
-                elif res.is_intercalary:
+                if res.is_intercalary:
                     rec_to_add.resolved = True
 
                 new_ends: list[EndStateRecord] = []
@@ -1782,7 +1591,6 @@ def run_finish(args: argparse.Namespace) -> None:
         end_states=end_state_records,
         resolutions=resolution_records,
         gap_resolutions=engine.gap_resolutions,
-        dropout_resolutions=engine.dropout_resolutions,
         rdna_resolutions=rdna_resolutions,
         prefix=prefix,
         junctions=junction_records,
@@ -1872,7 +1680,16 @@ def run_finish(args: argparse.Namespace) -> None:
             if path is not None:
                 candidate_sources[key] = _source_identity(path)
         emit_end_candidates(
-            build_end_candidates(catalog_entries, agp_records, end_evidence, candidate_sources), args.out_dir
+            build_end_candidates(
+                catalog_entries,
+                agp_records,
+                end_evidence,
+                candidate_sources,
+                graph=graph,
+                ledger_map=ledger_map,
+                core_coverage=core_coverage,
+            ),
+            args.out_dir,
         )
 
     excluded_target: Path

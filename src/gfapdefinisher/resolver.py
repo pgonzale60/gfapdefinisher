@@ -1,10 +1,9 @@
 """ONT spanning-read resolution engine for variable satellite gaps and orphan caps.
 
-Implements BIO-001 (unconditional terminal completion) and BIO-004 (representative
-repeat preservation for variable-length tandem satellites). Bridges candidate unitig
-ports using long ONT reads, detects innermost boundary hits to disambiguate multivalent
-satellite repeat arrays, computes empirical gap distributions, and emits ratified
-ResolutionRecord and EndStateRecord instances.
+Bridges candidate unitig ports using long ONT reads, detects innermost boundary hits to
+disambiguate multivalent satellite repeat arrays, computes empirical gap distributions and
+emits ResolutionRecord and EndStateRecord instances. A bridged gap is declared as an N gap
+sized from the spanning reads; no read sequence enters the output.
 """
 
 from __future__ import annotations
@@ -12,14 +11,14 @@ from __future__ import annotations
 import gzip
 import io
 import statistics
-from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from gfapdefinisher.emitter import DEFAULT_AGP_POLICY, AgpPolicy
+from gfapdefinisher.emitter import DEFAULT_AGP_POLICY
 from gfapdefinisher.models import SegmentPort, Strand
 from gfapdefinisher.policy import DEFAULT_POLICY, Policy
 from gfapdefinisher.resolutions import (
@@ -52,31 +51,6 @@ def _parse_port_spec(port: str | SegmentPort) -> tuple[str, Strand]:
     if s.endswith("-"):
         return s[:-1], Strand.REVERSE
     return s, Strand.FORWARD
-
-
-SATELLITE_KMER_BP = 15
-SATELLITE_MIN_TIP_REPEATS = 5
-
-
-def tip_satellite_kmer(oriented_seq: str, window: int, policy: Policy = DEFAULT_POLICY) -> tuple[str, int] | None:
-    """Return the dominant non-telomeric k-mer in the outward tip of an oriented sequence.
-
-    The tip is the last ``window`` bases. Returns ``(kmer, count)`` when the most
-    frequent k-mer recurs at least ``SATELLITE_MIN_TIP_REPEATS`` times and is not a
-    canonical telomeric repeat; otherwise ``None``.
-    """
-    if len(oriented_seq) < window:
-        return None
-    tip = oriented_seq[-window:]
-    kmers = Counter(tip[i : i + SATELLITE_KMER_BP] for i in range(len(tip) - SATELLITE_KMER_BP + 1))
-    if not kmers:
-        return None
-    top_kmer, top_cnt = kmers.most_common(1)[0]
-    if top_cnt < SATELLITE_MIN_TIP_REPEATS:
-        return None
-    if policy.telomere.motif_forward.value in top_kmer or policy.telomere.motif_reverse.value in top_kmer:
-        return None
-    return top_kmer, top_cnt
 
 
 def _port_boundary_slack(hit: PafHit, is_left: bool, strand: Strand) -> int:
@@ -245,7 +219,6 @@ class SpanningRead:
         gap_length: Spliced gap interval length in base pairs.
         q_from: Query start coordinate of gap interval.
         q_to: Query end coordinate of gap interval.
-        sequence: Extracted representative gap sequence if baited or provided.
     """
 
     qname: str
@@ -255,7 +228,6 @@ class SpanningRead:
     gap_length: int
     q_from: int
     q_to: int
-    sequence: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -279,8 +251,6 @@ class SatelliteGapResolution:
     resolution_record: ResolutionRecord
     end_state_record: EndStateRecord
     spanning_reads: list[SpanningRead]
-    representative_read: SpanningRead | None = None
-    representative_sequence: str | None = None
     distribution: GapDistribution | None = None
     intermediate_ports: tuple[SegmentPort, ...] = ()
 
@@ -292,8 +262,6 @@ class SatelliteGapResolution:
         resolution_record: ResolutionRecord | None = None,
         end_state_record: EndStateRecord | None = None,
         spanning_reads: list[SpanningRead] | None = None,
-        representative_read: SpanningRead | None = None,
-        representative_sequence: str | None = None,
         distribution: GapDistribution | None = None,
         intermediate_ports: tuple[SegmentPort, ...] | Sequence[SegmentPort] = (),
         *,
@@ -310,8 +278,6 @@ class SatelliteGapResolution:
             raise ValueError("end_state_record cannot be empty.")
         self.end_state_record = end_state_record
         self.spanning_reads = spanning_reads if spanning_reads is not None else []
-        self.representative_read = representative_read
-        self.representative_sequence = representative_sequence
         self.distribution = distribution
         self.intermediate_ports = tuple(intermediate_ports)
 
@@ -333,10 +299,6 @@ class SatelliteGapResolution:
             name, strand = _parse_port_spec(self.resolution_record.right_anchor_port)
             return SegmentPort(name, strand)
         return None
-
-    @property
-    def patched_sequence(self) -> str | None:
-        return self.representative_sequence
 
     @property
     def median_gap_bp(self) -> float:
@@ -434,8 +396,7 @@ class OntBridgingEngine:
     """Resolution engine bridging assembly graph ports with long ONT reads.
 
     Provides innermost boundary hit detection to resolve multivalent tandem satellite
-    repeat alignments, empirical gap length distribution statistics, and BIO-004
-    representative sequence selection.
+    repeat alignments and empirical gap length distribution statistics.
     """
 
     def __init__(
@@ -464,7 +425,6 @@ class OntBridgingEngine:
             self.policy = policy
 
         self.gap_resolutions: list[SatelliteGapResolution] = []
-        self.dropout_resolutions: list[tuple[ResolutionRecord, EndStateRecord, str | None]] = []
 
     def collect_spanning_read_ids(
         self,
@@ -672,7 +632,6 @@ class OntBridgingEngine:
         paf_source: Path | str | TextIO | Iterable[str] | Iterable[PafHit],
         end_states: list[EndStateRecord],
         quirks: list[ResolutionRecord],
-        reads_sequences: Mapping[str, str] | Path | str | None = None,
     ) -> tuple[list[EndStateRecord], list[ResolutionRecord]]:
         """Identify candidate variable satellite gap pairs and resolve them via ONT bridging."""
         orphan_caps = self.identify_orphan_caps()
@@ -787,10 +746,6 @@ class OntBridgingEngine:
                 return hits_by_target.get(b1, [])
             return hits_by_target.get(b1, []) + hits_by_target.get(b2, [])
 
-        active_reads: Mapping[str, str] | None = None
-        if not isinstance(reads_sequences, str | Path):
-            active_reads = reads_sequences
-
         pair_counts: dict[tuple[str, str], int] = defaultdict(int)
         for read_hits in hits_by_read.values():
             if len(read_hits) < 2:
@@ -879,7 +834,6 @@ class OntBridgingEngine:
                             paf_source=_pair_hits(a_port, c_port),
                             left_port=a_port,
                             right_port=c_port,
-                            reads_sequences=active_reads,
                         )
                         if len(sp) > len(best_spanning):
                             best_spanning = sp
@@ -895,14 +849,12 @@ class OntBridgingEngine:
                     paf_source=cand_pair_hits,
                     left_port=cand_left,
                     right_port=cand_right,
-                    reads_sequences=active_reads,
                 )
                 if not spanning:
                     spanning = self.collect_spanning_reads(
                         paf_source=cand_pair_hits,
                         left_port=cand_right,
                         right_port=cand_left,
-                        reads_sequences=active_reads,
                     )
                     if spanning and (matched_end is None or not orphan_caps):
                         left_port, right_port = cand_right, cand_left
@@ -930,7 +882,6 @@ class OntBridgingEngine:
                     right_port=right_port,
                     paf_source=_pair_hits(left_port, right_port),
                     spanning_reads=spanning,
-                    reads_sequences=reads_sequences,
                     core_coverage_bp_median=matched_end.core_coverage_bp_median if matched_end else None,
                     core_depth_ratio=matched_end.germline_depth_ratio if matched_end else None,
                     somatic_depth_ratio=matched_end.somatic_depth_ratio if matched_end else None,
@@ -1006,7 +957,6 @@ class OntBridgingEngine:
                         paf_source=_pair_hits(anchor_port, mid_entry),
                         left_port=anchor_port,
                         right_port=mid_entry,
-                        reads_sequences=active_reads,
                     )
                     if len(sp1) >= floor:
                         if best_hop1 is None or len(sp1) > len(best_hop1[1]):
@@ -1028,7 +978,6 @@ class OntBridgingEngine:
                         paf_source=_pair_hits(mid_exit, c_port),
                         left_port=mid_exit,
                         right_port=c_port,
-                        reads_sequences=active_reads,
                     )
                     if len(sp2) >= floor and self._has_terminal_telomere(c_port):
                         if best_hop2 is None or len(sp2) > len(best_hop2[1]):
@@ -1047,7 +996,6 @@ class OntBridgingEngine:
                     paf_source=_pair_hits(anchor_port, mid_entry),
                     gap_index=1,
                     spanning_reads=sp1,
-                    reads_sequences=reads_sequences,
                     core_coverage_bp_median=er.core_coverage_bp_median,
                     core_depth_ratio=er.germline_depth_ratio,
                     somatic_depth_ratio=er.somatic_depth_ratio,
@@ -1063,7 +1011,6 @@ class OntBridgingEngine:
                     paf_source=_pair_hits(mid_exit, c_port),
                     gap_index=2,
                     spanning_reads=sp2,
-                    reads_sequences=reads_sequences,
                     core_coverage_bp_median=er.core_coverage_bp_median,
                     core_depth_ratio=er.germline_depth_ratio,
                     somatic_depth_ratio=er.somatic_depth_ratio,
@@ -1097,238 +1044,6 @@ class OntBridgingEngine:
                 quirks.append(res2.resolution_record)
                 break
 
-        end_states, quirks = self.resolve_subtelomeric_satellite_caps(
-            end_states=end_states,
-            quirks=quirks,
-            orphan_caps=orphan_caps,
-            used_cap_segs=used_cap_segs,
-            resolved_end_keys=resolved_end_keys,
-        )
-
-        return end_states, quirks
-
-    def resolve_subtelomeric_satellite_caps(
-        self,
-        end_states: list[EndStateRecord],
-        quirks: list[ResolutionRecord],
-        orphan_caps: dict[str, tuple[str, str]] | None = None,
-        used_cap_segs: set[str] | None = None,
-        resolved_end_keys: set[tuple[str, str]] | None = None,
-    ) -> tuple[list[EndStateRecord], list[ResolutionRecord]]:
-        """Resolve remaining unresolved ends whose distal tip terminates in a tandem satellite repeat matching an orphan cap."""
-        if self.graph is None:
-            return end_states, quirks
-        if orphan_caps is None:
-            orphan_caps = self.identify_orphan_caps()
-        if used_cap_segs is None:
-            used_cap_segs = set()
-        if resolved_end_keys is None:
-            resolved_end_keys = set()
-            for er in end_states:
-                if er.resolved:
-                    resolved_end_keys.add((er.chrom, er.side))
-                    if hasattr(er, "segment_id"):
-                        resolved_end_keys.add((er.segment_id, er.side))
-
-        window = self.policy.ont.min_anchor_bp.value * 2
-        min_repeats = SATELLITE_MIN_TIP_REPEATS
-        floor = self.policy.ont.min_spanning_reads.value
-        unknown_gap = getattr(self.policy, "agp", AgpPolicy()).unknown_gap_bp.value
-        has_pde_forks = any(bool(e.somatic_port) for e in end_states)
-
-        for er in list(end_states):
-            end_key = (getattr(er, "segment_id", er.chrom), er.side)
-            if (
-                er.resolved
-                or er.germline_port is None
-                or end_key in resolved_end_keys
-                or (er.chrom, er.side) in resolved_end_keys
-            ):
-                continue
-            if er.chrom in orphan_caps or er.germline_port.rstrip("+-") in orphan_caps:
-                continue
-            if has_pde_forks and not er.somatic_port:
-                continue
-
-            anchor_name, anchor_strand = _parse_port_spec(er.germline_port)
-            anchor_port = SegmentPort(anchor_name, anchor_strand)
-            anchor_seg = self.graph.segments.get(anchor_name)
-            if anchor_seg is None or not anchor_seg.sequence:
-                continue
-
-            anchor_seq = (
-                anchor_seg.sequence if anchor_strand == Strand.FORWARD else reverse_complement(anchor_seg.sequence)
-            )
-            tip = tip_satellite_kmer(anchor_seq, window, self.policy)
-            if tip is None:
-                continue
-            top_kmer = tip[0]
-
-            rc_top = reverse_complement(top_kmer)
-
-            for cap_id in sorted(orphan_caps.keys() - used_cap_segs):
-                if cap_id == anchor_name or cap_id == er.chrom:
-                    continue
-                cap_seg = self.graph.segments.get(cap_id)
-                if cap_seg is None or not cap_seg.sequence:
-                    continue
-
-                cap_seq = cap_seg.sequence
-                cnt_in_cap = cap_seq.count(top_kmer) + cap_seq.count(rc_top)
-                if cnt_in_cap < floor:
-                    continue
-
-                cap_tel_port, _ = orphan_caps[cap_id]
-                cap_tel_name, cap_tel_strand = _parse_port_spec(cap_tel_port)
-                cap_port = SegmentPort(cap_tel_name, cap_tel_strand)
-
-                # Scan unplaced degree-0 satellite-only unitigs carrying top_kmer
-                intermediate_ports: list[SegmentPort] = []
-                anchor_top_forward = anchor_seq.count(top_kmer) >= anchor_seq.count(rc_top)
-
-                for seg_id in sorted(self.graph.segments.keys()):
-                    if (
-                        seg_id == anchor_name
-                        or seg_id == er.chrom
-                        or seg_id == cap_id
-                        or seg_id in orphan_caps
-                        or seg_id in used_cap_segs
-                    ):
-                        continue
-                    if self._is_contam_unitig(seg_id):
-                        continue
-                    if self._get_usco_count(seg_id) > 0:
-                        continue
-                    p_fwd = SegmentPort(seg_id, Strand.FORWARD)
-                    p_rev = SegmentPort(seg_id, Strand.REVERSE)
-                    if self.graph.degree(p_fwd) != 0 or self.graph.degree(p_rev) != 0:
-                        continue
-                    if self._has_terminal_telomere(p_fwd) or self._has_terminal_telomere(p_rev):
-                        continue
-
-                    sat_seg = self.graph.segments[seg_id]
-                    if not sat_seg.sequence:
-                        continue
-                    sat_seq = sat_seg.sequence
-                    fwd_cnt = sat_seq.count(top_kmer)
-                    rev_cnt = sat_seq.count(rc_top)
-                    if fwd_cnt + rev_cnt < min_repeats:
-                        continue
-
-                    if anchor_top_forward:
-                        chosen_strand = Strand.FORWARD if fwd_cnt >= rev_cnt else Strand.REVERSE
-                    else:
-                        chosen_strand = Strand.REVERSE if fwd_cnt >= rev_cnt else Strand.FORWARD
-
-                    intermediate_ports.append(SegmentPort(seg_id, chosen_strand))
-
-                intermediate_ports.sort(
-                    key=lambda p: (
-                        -(
-                            (
-                                self.graph.segments[p.name].sequence.count(top_kmer)
-                                if self.graph.segments[p.name].sequence
-                                else 0
-                            )
-                            + (
-                                self.graph.segments[p.name].sequence.count(rc_top)
-                                if self.graph.segments[p.name].sequence
-                                else 0
-                            )
-                        ),
-                        -self.graph.segments[p.name].length,
-                        p.name,
-                    )
-                )
-
-                for p in intermediate_ports:
-                    used_cap_segs.add(p.name)
-
-                unitig_ids = (anchor_name, *(p.name for p in intermediate_ports), cap_id)
-
-                feature_id_res = build_feature_id(ResolutionType.SUBTELOMERIC_SATELLITE_CAP, er.chrom, er.side, index=1)
-                feature_id_end = build_feature_id(EndState.END_COMPLETE, er.chrom, er.side)
-
-                resolution_record = ResolutionRecord(
-                    feature_id=feature_id_res,
-                    chrom=er.chrom,
-                    side=er.side,
-                    resolution_type=ResolutionType.SUBTELOMERIC_SATELLITE_CAP,
-                    spanning_read_count=0,
-                    length_min_bp=unknown_gap,
-                    length_median_bp=unknown_gap,
-                    length_max_bp=unknown_gap,
-                    length_iqr_bp=0,
-                    repeat_monomer_len_bp=None,
-                    copy_number_range=None,
-                    left_anchor_port=anchor_port.to_symbol(),
-                    right_anchor_port=cap_port.to_symbol(),
-                    agp_component_type="U",
-                    agp_linkage_evidence="satellite-kmer",
-                    unitig_ids=unitig_ids,
-                    read_count=0,
-                    core_coverage_bp_median=er.core_coverage_bp_median,
-                    core_depth_ratio=er.germline_depth_ratio,
-                    representative_sequence_selected=False,
-                    sequence_provenance="HiFi-germline",
-                    unpolished=False,
-                    notes="Resolved via subtelomeric satellite capping heuristic; unbridged repeat gap (type U)",
-                )
-
-                end_state_record = EndStateRecord(
-                    feature_id=feature_id_end,
-                    chrom=er.chrom,
-                    side=er.side,
-                    state=EndState.END_COMPLETE,
-                    somatic_port=er.somatic_port,
-                    germline_port=cap_port.to_symbol(),
-                    shared_port=None,
-                    core_coverage_bp_median=er.core_coverage_bp_median,
-                    somatic_depth_ratio=er.somatic_depth_ratio,
-                    germline_depth_ratio=er.germline_depth_ratio,
-                    resolved=True,
-                    notes=f"Resolved via subtelomeric satellite capping heuristic to orphan cap {cap_id}",
-                )
-
-                res = SatelliteGapResolution(
-                    chrom=er.chrom,
-                    side=er.side,
-                    state=EndState.END_COMPLETE,
-                    resolution_record=resolution_record,
-                    end_state_record=end_state_record,
-                    spanning_reads=[],
-                    representative_read=None,
-                    representative_sequence=None,
-                    distribution=None,
-                    intermediate_ports=tuple(intermediate_ports),
-                )
-                self.gap_resolutions.append(res)
-                resolved_end_keys.add((er.chrom, er.side))
-                if hasattr(er, "segment_id"):
-                    resolved_end_keys.add((er.segment_id, er.side))
-                used_cap_segs.add(cap_id)
-
-                new_ends = []
-                for e_rec in end_states:
-                    if e_rec.chrom == er.chrom and e_rec.side == er.side:
-                        new_ends.append(end_state_record)
-                    else:
-                        new_ends.append(e_rec)
-                end_states = new_ends
-
-                quirks = [
-                    q
-                    for q in quirks
-                    if not (
-                        q.chrom == er.chrom
-                        and q.side == er.side
-                        and q.resolution_type
-                        in (ResolutionType.SAT_GAP_VARIABLE, ResolutionType.SUBTELOMERIC_SATELLITE_CAP)
-                    )
-                ]
-                quirks.append(resolution_record)
-                break
-
         return end_states, quirks
 
     def collect_spanning_reads(
@@ -1340,7 +1055,6 @@ class OntBridgingEngine:
         min_anchor_bp: int | None = None,
         max_boundary_slack: int | None = None,
         min_mapq: int | None = None,
-        reads_sequences: Mapping[str, str] | None = None,
     ) -> list[SpanningRead]:
         """Identify long reads bridging candidate ports with innermost boundary hit detection.
 
@@ -1355,7 +1069,6 @@ class OntBridgingEngine:
             min_anchor_bp: Minimum alignment length threshold (from policy by default).
             max_boundary_slack: Maximum terminal slack threshold (from policy by default).
             min_mapq: Minimum mapping quality threshold (from policy by default).
-            reads_sequences: Optional dictionary mapping read ID to nucleotide sequence.
 
         Returns:
             List of validated SpanningRead objects sorted by read ID.
@@ -1447,9 +1160,6 @@ class OntBridgingEngine:
                             inner_dist = rh.qstart - lh.qend
                             if min_inner_distance is None or inner_dist < min_inner_distance:
                                 min_inner_distance = inner_dist
-                                seq = None
-                                if reads_sequences and qname in reads_sequences:
-                                    seq = reads_sequences[qname][begin:end]
                                 best_candidate = SpanningRead(
                                     qname=qname,
                                     strand="+",
@@ -1458,7 +1168,6 @@ class OntBridgingEngine:
                                     gap_length=end - begin,
                                     q_from=begin,
                                     q_to=end,
-                                    sequence=seq,
                                 )
 
             # 2. Reverse walk orientation: Right before Left (R.qend <= L.qstart)
@@ -1475,10 +1184,6 @@ class OntBridgingEngine:
                             inner_dist = lh.qstart - rh.qend
                             if min_inner_distance is None or inner_dist < min_inner_distance:
                                 min_inner_distance = inner_dist
-                                seq = None
-                                if reads_sequences and qname in reads_sequences:
-                                    raw_seq = reads_sequences[qname][begin:end]
-                                    seq = reverse_complement(raw_seq)
                                 best_candidate = SpanningRead(
                                     qname=qname,
                                     strand="-",
@@ -1487,7 +1192,6 @@ class OntBridgingEngine:
                                     gap_length=end - begin,
                                     q_from=begin,
                                     q_to=end,
-                                    sequence=seq,
                                 )
 
             if best_candidate is not None:
@@ -1557,7 +1261,6 @@ class OntBridgingEngine:
         *,
         gap_index: int = 1,
         spanning_reads: Sequence[SpanningRead] | None = None,
-        reads_sequences: Mapping[str, str] | Path | str | None = None,
         repeat_monomer_len_bp: int | None = None,
         core_coverage_bp_median: float | None = None,
         core_depth_ratio: float | None = None,
@@ -1567,12 +1270,11 @@ class OntBridgingEngine:
         min_spanning_reads: int | None = None,
         notes: str = "",
     ) -> SatelliteGapResolution:
-        """Resolve a variable satellite gap locus to END_COMPLETE or END_GERMLINE_ORPHAN.
+        """Declare a variable satellite gap locus from spanning reads.
 
-        Implements BIO-004:
-        - When bridged by >= min_spanning_reads, selects representative sequence from
-          candidate read closest to empirical median gap length without generic N collapse.
-        - Resolves chromosome end state to EndState.END_COMPLETE (or END_GERMLINE_ORPHAN if unbridged).
+        - When bridged by >= min_spanning_reads, records an N gap sized to the empirical median
+          gap length; no read sequence is copied.
+        - Records the end as EndState.END_COMPLETE when bridged, END_GERMLINE_ORPHAN if unbridged.
         - Emits typed ResolutionRecord and EndStateRecord instances for biological ledger tracking.
 
         Args:
@@ -1583,7 +1285,6 @@ class OntBridgingEngine:
             paf_source: Optional PAF file path or stream to extract spanning reads.
             gap_index: 1-based occurrence index for the quirk feature identifier.
             spanning_reads: Pre-collected SpanningRead sequence if already computed.
-            reads_sequences: Optional dictionary mapping read ID to sequence.
             repeat_monomer_len_bp: Known repeating satellite monomer length in bp.
             core_coverage_bp_median: Somatic core reference depth ($C_{core}$).
             core_depth_ratio: Relative depth ratio ($D / C_{core}$).
@@ -1603,7 +1304,6 @@ class OntBridgingEngine:
                     paf_source,
                     left_port,
                     right_port,
-                    reads_sequences=reads_sequences,
                 )
         else:
             reads_list = list(spanning_reads)
@@ -1625,33 +1325,6 @@ class OntBridgingEngine:
         if len(reads_list) >= floor:
             # Successfully bridged
             dist = self.compute_distribution(reads_list)
-            best_read = min(
-                reads_list,
-                key=lambda c: (abs(c.gap_length - dist.median_bp), c.gap_length, c.qname),
-            )
-
-            rep_seq = best_read.sequence
-            if rep_seq is None and reads_sequences:
-                if isinstance(reads_sequences, str | Path):
-                    seqs_map = load_reads_sequences(reads_sequences, target_qnames={best_read.qname})
-                else:
-                    seqs_map = reads_sequences
-                if best_read.qname in seqs_map:
-                    raw_seq = seqs_map[best_read.qname][best_read.q_from : best_read.q_to]
-                    rep_seq = reverse_complement(raw_seq) if best_read.strand == "-" else raw_seq
-
-            if rep_seq is not None and best_read.sequence is None:
-                best_read = SpanningRead(
-                    qname=best_read.qname,
-                    strand=best_read.strand,
-                    left_hit=best_read.left_hit,
-                    right_hit=best_read.right_hit,
-                    gap_length=best_read.gap_length,
-                    q_from=best_read.q_from,
-                    q_to=best_read.q_to,
-                    sequence=rep_seq,
-                )
-
             copy_number_range: str | None = None
             if repeat_monomer_len_bp and repeat_monomer_len_bp > 0:
                 cn_min = dist.min_bp // repeat_monomer_len_bp
@@ -1662,8 +1335,8 @@ class OntBridgingEngine:
             feature_id_end = build_feature_id(state, chrom, side)
 
             quirk_notes = (
-                f"Bridged by {len(reads_list)} ONT reads; representative sequence selected "
-                f"from {best_read.qname} closest to median gap {dist.median_bp} bp (BIO-004)"
+                f"Bridged by {len(reads_list)} ONT reads; N gap sized to the median spanning gap "
+                f"{dist.median_bp} bp, no read sequence copied"
             )
             if notes:
                 quirk_notes = f"{quirk_notes}; {notes}"
@@ -1691,13 +1364,10 @@ class OntBridgingEngine:
                 right_anchor_port=right_str,
                 agp_component_type="W",
                 agp_linkage_evidence="ont-spanning",
-                unitig_ids=(right_name, best_read.qname) if rep_seq is not None else (right_name,),
+                unitig_ids=(right_name,),
                 read_count=len(reads_list),
                 core_coverage_bp_median=core_coverage_bp_median,
                 core_depth_ratio=core_depth_ratio,
-                representative_sequence_selected=True,
-                sequence_provenance="ONT-derived",
-                unpolished=True,
                 notes=quirk_notes,
             )
 
@@ -1723,8 +1393,6 @@ class OntBridgingEngine:
                 resolution_record=resolution_record,
                 end_state_record=end_state_record,
                 spanning_reads=reads_list,
-                representative_read=best_read,
-                representative_sequence=rep_seq,
                 distribution=dist,
             )
             self.gap_resolutions.append(res)
@@ -1763,7 +1431,6 @@ class OntBridgingEngine:
             read_count=len(reads_list),
             core_coverage_bp_median=core_coverage_bp_median,
             core_depth_ratio=core_depth_ratio,
-            representative_sequence_selected=False,
             notes=quirk_notes,
         )
 
@@ -1789,258 +1456,7 @@ class OntBridgingEngine:
             resolution_record=resolution_record,
             end_state_record=end_state_record,
             spanning_reads=reads_list,
-            representative_read=None,
-            representative_sequence=None,
             distribution=dist,
         )
         self.gap_resolutions.append(res)
         return res
-
-    def _find_distal_germline_targets(self, germline_port: SegmentPort) -> list[SegmentPort]:
-        """Find candidate distal germline telomeric caps reachable from germline_port."""
-        if self.graph is None:
-            return []
-        distal_targets: list[SegmentPort] = []
-        visited = {germline_port.name}
-        queue = [germline_port]
-        while queue:
-            p = queue.pop(0)
-            exit_port = p.invert()
-            outgoing = self.graph.get_outgoing(exit_port)
-            for edge in outgoing:
-                nxt = edge.to_port
-                if nxt.name not in visited:
-                    visited.add(nxt.name)
-                    distal_targets.append(nxt)
-                    if self.graph.degree(nxt.invert()) > 0:
-                        queue.append(nxt)
-        orphan_caps = self.identify_orphan_caps()
-        for cap_seg, (_tel_port, inward_port) in orphan_caps.items():
-            if cap_seg not in visited:
-                p_name, p_strand = _parse_port_spec(inward_port)
-                distal_targets.append(SegmentPort(name=p_name, strand=p_strand))
-        return distal_targets
-
-    def resolve_somatic_dropout(
-        self,
-        chrom: str,
-        side: str,
-        stem_port: SegmentPort,
-        germline_port: SegmentPort,
-        somatic_port: SegmentPort,
-        paf_path: str | Path | Iterable[PafHit],
-        reads_fasta: dict[str, str] | Path | str | None = None,
-        *,
-        core_coverage_bp_median: float | None = None,
-        somatic_depth_ratio: float | None = None,
-        germline_depth_ratio: float | None = None,
-        core_depth_ratio: float | None = None,
-        gap_index: int = 1,
-        notes: str = "",
-    ) -> tuple[ResolutionRecord, EndStateRecord, str | None]:
-        """Resolve a somatic dropout chromosome end via spanning ONT reads.
-
-        At chromosome ends where the somatic branch suffers a sequencing dropout,
-        searches for spanning ONT reads bridging the stem port into the germline
-        cap unitig (or through to the distal germline telomeric cap). If spanning
-        reads exist:
-        - Extracts representative sequence from candidate read closest to empirical
-          median gap length (BIO-004).
-        - Resolves chromosome end state to EndState.END_COMPLETE (resolved=True),
-          setting notes="ONT-derived sequence resolved germline telomere".
-        - Emits ResolutionRecord documenting the rescued dropout stub
-          (ResolutionType.LOW_SUPPORT_STUB), with representative_sequence_selected=True.
-
-        If no spanning reads exist:
-        - Retains EndState.END_SOMATIC_MISSING (resolved=False).
-        - Emits ResolutionRecord with representative_sequence_selected=False.
-
-        Args:
-            chrom: Chromosome name (e.g. 'IV', 'V').
-            side: Arm end ('5p' or '3p').
-            stem_port: Stem unitig port entering the bifurcation.
-            germline_port: Intact germline cap or continuation unitig port.
-            somatic_port: Somatic dropout stub unitig port.
-            paf_path: PAF file path or stream to extract spanning reads.
-            reads_fasta: Optional dictionary mapping read ID to nucleotide sequence.
-            core_coverage_bp_median: Somatic core reference depth ($C_{core}$).
-            somatic_depth_ratio: Somatic cap depth ratio relative to core.
-            germline_depth_ratio: Germline cap depth ratio relative to core.
-            core_depth_ratio: Feature depth relative to somatic core coverage.
-            gap_index: 1-based occurrence index for quirk feature identifier.
-            notes: Contextual provenance notes.
-
-        Returns:
-            Tuple of (ResolutionRecord, EndStateRecord, representative_sequence).
-        """
-        cand_targets = [germline_port]
-        cand_targets.extend(self._find_distal_germline_targets(germline_port))
-
-        spanning_reads: list[SpanningRead] = []
-        resolved_germline_port = germline_port
-
-        if isinstance(paf_path, str | Path):
-            p = Path(paf_path)
-            if p.exists():
-                for target in cand_targets:
-                    reads = self.collect_spanning_reads(
-                        p,
-                        stem_port,
-                        target,
-                        reads_sequences=reads_fasta,
-                    )
-                    if reads:
-                        spanning_reads = reads
-                        resolved_germline_port = target
-                        break
-        else:
-            for target in cand_targets:
-                reads = self.collect_spanning_reads(
-                    paf_path,
-                    stem_port,
-                    target,
-                    reads_sequences=reads_fasta,
-                )
-                if reads:
-                    spanning_reads = reads
-                    resolved_germline_port = target
-                    break
-
-        stem_str = stem_port.to_symbol() if hasattr(stem_port, "to_symbol") else str(stem_port)
-        germline_str = (
-            resolved_germline_port.to_symbol()
-            if hasattr(resolved_germline_port, "to_symbol")
-            else str(resolved_germline_port)
-        )
-        somatic_str = somatic_port.to_symbol() if hasattr(somatic_port, "to_symbol") else str(somatic_port)
-        somatic_name = getattr(somatic_port, "name", str(somatic_port))
-
-        feature_id_res = build_feature_id(ResolutionType.LOW_SUPPORT_STUB, chrom, side, index=gap_index)
-        core_ratio = core_depth_ratio if core_depth_ratio is not None else somatic_depth_ratio
-
-        if spanning_reads:
-            dist = self.compute_distribution(spanning_reads)
-            best_read = min(
-                spanning_reads,
-                key=lambda c: (abs(c.gap_length - dist.median_bp), c.gap_length, c.qname),
-            )
-
-            rep_seq = best_read.sequence
-            if rep_seq is None and reads_fasta:
-                if isinstance(reads_fasta, str | Path):
-                    seqs_map = load_reads_sequences(reads_fasta, target_qnames={best_read.qname})
-                else:
-                    seqs_map = reads_fasta
-                if best_read.qname in seqs_map:
-                    raw_seq = seqs_map[best_read.qname][best_read.q_from : best_read.q_to]
-                    rep_seq = reverse_complement(raw_seq) if best_read.strand == "-" else raw_seq
-
-            state = EndState.END_COMPLETE
-            feature_id_end = build_feature_id(state, chrom, side)
-
-            end_notes = "ONT-derived sequence resolved germline telomere"
-            if notes:
-                end_notes = f"{end_notes}; {notes}"
-
-            quirk_notes = (
-                f"Rescued somatic dropout stub via {len(spanning_reads)} spanning ONT reads; "
-                f"unpolished ONT-derived representative sequence selected from {best_read.qname} "
-                f"closest to median gap {dist.median_bp} bp (BIO-004)"
-            )
-            if notes:
-                quirk_notes = f"{quirk_notes}; {notes}"
-
-            resolution_record = ResolutionRecord(
-                feature_id=feature_id_res,
-                chrom=chrom,
-                side=side,
-                resolution_type=ResolutionType.LOW_SUPPORT_STUB,
-                spanning_read_count=len(spanning_reads),
-                length_min_bp=dist.min_bp,
-                length_median_bp=dist.median_bp,
-                length_max_bp=dist.max_bp,
-                length_iqr_bp=dist.iqr_bp,
-                left_anchor_port=stem_str,
-                right_anchor_port=germline_str,
-                agp_component_type="W",
-                agp_linkage_evidence="ont-spanning",
-                unitig_ids=(somatic_name,),
-                read_count=len(spanning_reads),
-                core_coverage_bp_median=core_coverage_bp_median,
-                core_depth_ratio=core_ratio,
-                representative_sequence_selected=True,
-                sequence_provenance="ONT-derived",
-                unpolished=True,
-                notes=quirk_notes,
-            )
-
-            end_state_record = EndStateRecord(
-                feature_id=feature_id_end,
-                chrom=chrom,
-                side=side,
-                state=state,
-                somatic_port=somatic_str,
-                germline_port=germline_str,
-                shared_port=None,
-                core_coverage_bp_median=core_coverage_bp_median,
-                somatic_depth_ratio=somatic_depth_ratio,
-                germline_depth_ratio=germline_depth_ratio,
-                resolved=True,
-                notes=end_notes,
-            )
-
-            res_dropout = (resolution_record, end_state_record, rep_seq)
-            self.dropout_resolutions.append(res_dropout)
-            return res_dropout
-
-        state = EndState.END_SOMATIC_MISSING
-        feature_id_end = build_feature_id(state, chrom, side)
-
-        end_notes = f"Unrescued somatic dropout at {chrom}:{side}; insufficient ONT spanning support"
-        if notes:
-            end_notes = f"{end_notes}; {notes}"
-
-        quirk_notes = f"Unrescued somatic dropout stub at {chrom}:{side}; no spanning ONT reads found"
-        if notes:
-            quirk_notes = f"{quirk_notes}; {notes}"
-
-        resolution_record = ResolutionRecord(
-            feature_id=feature_id_res,
-            chrom=chrom,
-            side=side,
-            resolution_type=ResolutionType.LOW_SUPPORT_STUB,
-            spanning_read_count=0,
-            length_min_bp=None,
-            length_median_bp=None,
-            length_max_bp=None,
-            length_iqr_bp=None,
-            left_anchor_port=stem_str,
-            right_anchor_port=germline_str,
-            agp_component_type="U",
-            agp_linkage_evidence="unbridged",
-            unitig_ids=(somatic_name,),
-            read_count=0,
-            core_coverage_bp_median=core_coverage_bp_median,
-            core_depth_ratio=core_ratio,
-            representative_sequence_selected=False,
-            notes=quirk_notes,
-        )
-
-        end_state_record = EndStateRecord(
-            feature_id=feature_id_end,
-            chrom=chrom,
-            side=side,
-            state=state,
-            somatic_port=None,
-            germline_port=germline_str,
-            shared_port=None,
-            core_coverage_bp_median=core_coverage_bp_median,
-            somatic_depth_ratio=somatic_depth_ratio,
-            germline_depth_ratio=germline_depth_ratio,
-            resolved=False,
-            notes=end_notes,
-        )
-
-        res_unrescued = (resolution_record, end_state_record, None)
-        self.dropout_resolutions.append(res_unrescued)
-        return res_unrescued

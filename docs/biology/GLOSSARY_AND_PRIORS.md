@@ -34,7 +34,7 @@ AI models frequently default to common literature heuristics. The following prio
 | **"High GC% or low GC% indicates bacterial contamination."** | **WRONG.** GC content varies across nematode chromosome regions (e.g. AT-rich satellites). Contaminant classification is delegated to deep-learning models (Tiara), not global GC filters. |
 | **"An assembly graph should be converted to a variation graph (vg/odgi)."** | **WRONG.** Blunt variation graphs destroy non-zero dovetail CIGAR overlaps and embedded read placements (`A` lines). We operate strictly on OLC GFA1 string graphs. |
 | **"If an arm reaches an rDNA array, that is a legitimate terminus."** | **WRONG.** Chromosomes end in telomeres, not rDNA. An arm entering an rDNA cassette must be bridged across the cassette to its authentic distal telomere cap. |
-| **"Variable satellite repeat differences can be collapsed into a 100-bp `N` gap."** | **WRONG.** Variable tandem repeats must retain representative repeat sequence for TRF calling, accompanied by AGP uncertainty annotations. |
+| **"Variable satellite repeat differences can be collapsed into a 100-bp `N` gap."** | **WRONG for the curated assembly.** `finish` declares a gap sized from the spanning reads and records their length distribution in the AGP metadata. The curated assembly carries one supported read's repeat sequence through a reviewed `curate` recipe, so TRF can call it. |
 | **"DF5120 unitig IDs can be hardcoded as special-case fallback rules."** | **WRONG.** DF5120 is a calibration benchmark, not a hardcoded target. No code may reference `utg000...` IDs or DF5120 names. |
 
 ---
