@@ -98,6 +98,11 @@ XFAIL: dict[tuple[str, str, str, str], str] = {
 }
 
 
+# Audit caps beyond a core-unitig telomere are listed only through ONT alignments (read anchors and spanning reads);
+# from the graph alone `finish` lists the somatic core unitig. Skip when the PAF is not staged.
+NEEDS_ONT_PAF = {("DF5120", "IV", "3p"), ("DF5120", "V", "3p")}
+
+
 def marks_for(check: str, sample: str, chrom: str, end: str):
     reason = XFAIL.get((check, sample, chrom, end))
     return [pytest.mark.xfail(strict=True, reason=f"#94: {reason}")] if reason else []
@@ -340,6 +345,12 @@ def test_audit_cap_is_a_listed_record_of_the_end(finish_dir, row):
     if found is None:
         pytest.skip("no finish scaffold end reaches this tip")
     end_id, reversed_, cat, tract = found
+    if (row["sample"], row["chrom"], row["end"]) in NEEDS_ONT_PAF and not (
+        BENCH / row["sample"] / "ont_to_utgs.paf"
+    ).exists():
+        pytest.skip(
+            f"{row['sample']} ONT alignments (ont_to_utgs.paf) not staged; the cap is reachable only through them"
+        )
     if not tool_tract(cat, tract) and not read_candidates(out)[end_id]["candidates"]:
         pytest.skip(f"{end_id} has no tract and no candidate record")
     listed = tool_records(out, end_id, reversed_)
