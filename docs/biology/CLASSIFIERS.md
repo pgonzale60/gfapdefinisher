@@ -43,7 +43,7 @@ Classifies the terminal sequence content within the subtelomeric scan window:
 
 | Class | Biological Basis & Decision Logic | Rule Reference |
 | :--- | :--- | :--- |
-| `telomeric_cap` | `evidence.has_terminal_telomere == True` | Physical end carries a dense, contiguous canonical nematode telomeric repeat array evaluated against `TelomerePolicy` (`min_terminal_repeat_count`, `max_terminal_offset_bp`, `max_internal_gap_bp`) as declared in `src/gfapdefinisher/policy/` as the single source of truth. Authenticates a biological chromosome end. | `BIO-001` |
+| `telomeric_cap` | `evidence.has_terminal_telomere == True` | Physical end carries a dense, contiguous canonical nematode telomeric repeat array evaluated against `TelomerePolicy` (`min_terminal_repeat_count`, `max_terminal_offset_bp`, `max_internal_gap_bp`) as declared in `src/gfapdefinisher/policy/` as the single source of truth. Marks a candidate chromosome end; germline completion requires the evidence defined in `BIO-001`. | `BIO-001` |
 | `rdna_cluster` | `evidence.has_terminal_rdna == True` | Port enters a 18S-5.8S-28S ribosomal RNA repeat array (Barrnap hit density). An rDNA cluster is an internal repeat tangle, **never** an authentic chromosome end. | `BIO-001` |
 | `none` | Neither terminal telomere nor terminal rDNA | Internal continuation, uncapped broken end, or unresolved subtelomeric segment. | `BIO-001` |
 
@@ -83,8 +83,8 @@ A segment port $p$ is called as a `PDE Junction` if and only if all of the follo
    Concurrently, at least one outgoing branch from $p$ exhibits a stoichiometric depth ratio relative to core somatic coverage ($C_{\text{core}}$) in the calibrated range:
    $$\text{policy.stoichiometry.min\_germline\_depth\_ratio} \le \frac{rd_{\text{germline}}}{C_{\text{core}}} \le \text{policy.stoichiometry.max\_germline\_depth\_ratio}$$
    governed strictly by `policy.stoichiometry` (`BIO-002`). Candidate germline branches are ranked by biological criteria (proximity to expected GRS stoichiometry $( \text{min} + \text{max} ) / 2$, segment length, and branch depth support), using unitig port name strictly as a deterministic tie-breaker. The germline continuation branch must be distinct from the somatic terminus branch.
-5. **Complex GRS Retention (`BIO-004`, `BIO-005`)**:
-   A candidate germline branch is accepted based on depth stoichiometry contrast regardless of whether it continues as an unbranched segment or leads into a complex repeat, satellite array, or graph tangle. Retaining the initial GRS entry from a confident PDE junction ensures partial GRS sequences and satellite arrays are preserved (`BIO-004`) rather than falsely discarding the diminution call.
+5. **Complex GRS Retention (`BIO-002`, `BIO-005`)**:
+   A candidate germline branch is accepted based on depth stoichiometry contrast regardless of whether it continues as an unbranched segment or leads into a complex repeat, satellite array, or graph tangle. Retaining the initial GRS entry from a confident PDE junction keeps partial GRS sequences and satellite arrays as candidates rather than falsely discarding the diminution call; satellite sequence is emitted only as observed (`BIO-004`).
 6. **Deterministic Label Assignment**:
    When detected, the junction call deterministically outputs:
    - `somatic_port`: The outgoing branch port heading into the somatic telomeric terminus.

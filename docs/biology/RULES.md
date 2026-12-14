@@ -6,10 +6,10 @@ All classifiers, decision engines, and termination logic in `gfapdefinisher` mus
 
 ---
 
-## BIO-001: Unconditional Terminal Completion
-- **Statement**: Every chromosome arm must be traversed until it is terminated by an authentic telomeric cap. An end that enters ribosomal RNA (rDNA) arrays or satellite arrays is considered **unresolved** until the traversal continues through to the distal telomeric cap.
-- **Rationale**: An rDNA or satellite cluster is an internal repeat, not a biological telomere. Accepting a naked rDNA end as an assembly terminus is biological nonsense and produces an incomplete genome.
-- **Falsifiable Criterion**: Any assembly walk that terminates at a node with high rDNA hit density without an authentic telomeric repeat array is classified as `INCOMPLETE` / `UNRESOLVED`.
+## BIO-001: Germline Terminal Completion Is Evidenced, Not Forced
+- **Statement**: A chromosome end is complete only when a germline telomeric cap is evidenced as defined by the chromosome-end decision ladder (PDE_origin [`scripts/chromosome_end_resolution/README.md`](https://github.com/pgonzale60/PDE_origin/blob/dev/scripts/chromosome_end_resolution/README.md), "Decision ladder"). The ladder sets the tract, anchoring and somatic-cluster requirements; this rule does not restate them. An end that enters a ribosomal RNA (rDNA) or satellite array stays unresolved until such a cap is linked to it; a cap linked only across an rDNA array is complete with a declared gap. Ends without that evidence are reported as `OPEN`, `PROVISIONAL` or `SATELLITE_PORT`. They are never closed by exclusion, sort order, k-mer family identity or depth ratio alone. A telomere-terminated tip at arm-level coverage is a somatic healing site, not a cap.
+- **Rationale**: An rDNA or satellite cluster is an internal repeat, not a telomere, and an abundant telomere tract can be a somatic healing site. Forcing every arm to a cap converts missing evidence into false completeness; an honest `OPEN` end is a result, a fabricated cap is an error.
+- **Falsifiable Criterion**: Every end reported complete names its cap molecules and flank anchor, and meets the ladder's `CAP` conditions. Any end closed by exclusion, by sort order, by k-mer family or by depth contrast alone, or capped at a somatic telomere-addition cluster, falsifies the implementation.
 
 ---
 
@@ -27,10 +27,10 @@ All classifiers, decision engines, and termination logic in `gfapdefinisher` mus
 
 ---
 
-## BIO-004: Repeat Representation Preservation for Variable Satellites
-- **Statement**: Where variable-length tandem satellite arrays exhibit read-length disagreement across alleles (e.g., Chr IV and V 3' loci), the assembly must emit sufficient representative repeat sequence for Tandem Repeats Finder (TRF) detection rather than collapsing the array into a single 100-bp `N` gap.
-- **Rationale**: Collapsing a complex multivalent repeat into a generic scaffolding gap obliterates biological satellite diversity and misleads downstream structural analyses.
-- **Falsifiable Criterion**: Satellite-linked junctions must preserve representative repeat units in the compiled FASTA and record gap uncertainty in the AGP 2.1 component metadata.
+## BIO-004: Satellite Arrays Are Reported As Observed, Never Represented
+- **Statement**: Sequence inside or beyond a tandem satellite array is emitted only as a verbatim slice of one named input record (input assembly, hifiasm unitig, HiFi or ONT read) anchored to the arm it is placed on. The whole array may be emitted from a single molecule only when that molecule is anchored in unique sequence on both sides, i.e. it is one observed allele. Otherwise the assembly emits the anchored flanks as observed and one AGP gap between them, sized to the best length estimate (median spanning-read length, else the minimum the data support) and recording the satellite family, the evidence (`ont-spanning`, `satellite-kmer`, ...) and the length uncertainty. Repeat units are never synthesised, concatenated from several records, or chosen as a "representative" stand-in for unobserved sequence.
+- **Rationale**: A made-up array is indistinguishable from a real one to TRF, read mapping and every later copy-number or break-site analysis. Allelic length disagreement is a fact to record, not to average away. Satellite identity belongs in the AGP and annotation, where it is labelled as inferred, not in the bases; the anchored flanks usually carry observed repeat units, so the array type stays detectable.
+- **Falsifiable Criterion**: Every non-N base in the compiled FASTA maps to a recorded source slice. Every satellite gap is an AGP gap row carrying family, evidence and size uncertainty. No base from a molecule that is not anchored on both sides crosses into an array.
 
 ---
 

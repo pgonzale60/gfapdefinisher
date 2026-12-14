@@ -1,6 +1,6 @@
 """rDNA cassette graph-walking resolver with head-to-tail copy chaining.
 
-Implements BIO-001 (unconditional terminal completion) and BIO-005 (lossless dovetail
+Implements BIO-001 (evidenced terminal completion) and BIO-005 (lossless dovetail
 overlap assembly) for chromosome ends entering nucleolar organizer regions (NOR) and
 ribosomal RNA gene clusters. Traverses connected rDNA-bearing unitigs, ensuring
 strictly consistent 18S -> 5.8S -> 28S transcriptional orientation without inversion switches,

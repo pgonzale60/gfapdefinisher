@@ -2,7 +2,7 @@
 
 Stitches unitig paths, rDNA cassettes, and bridged gaps into finished FASTA
 and AGP v2.1 outputs with empirical provenance metadata and unpolished sequence flags.
-Implements BIO-004 (repeat preservation) and BIO-005 (lossless overlap trimming).
+Implements BIO-004 (satellites reported as observed) and BIO-005 (lossless overlap trimming).
 """
 
 from __future__ import annotations
